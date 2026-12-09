@@ -1,0 +1,38 @@
+.venv/
+node_modules/
+dist/
+build/
+site/
+.cache/
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ty_cache/
+.claude/
+*.tsbuildinfo
+*__marimo__*
+notebooks/.data/
+.ipynb_checkpoints/
+.DS_Store
+.coverage
+.coverage.*
+htmlcov/
+.env
+
+# Generated frontend assets; included in Python distributions by Hatchling.
+/src/anymol/static/*.js
+/src/anymol/static/*.css
+/src/anymol/static/*.map
+
+# Generated VS Code extension bundle and staged packaging files.
+/vscode/dist/
+/vscode/*.vsix
+/vscode/LICENSE
+/vscode/THIRD_PARTY_NOTICES.md
+/vscode/licenses/
+
+# Keep private planning and performance work out of the widget project.
+AGENTS.md

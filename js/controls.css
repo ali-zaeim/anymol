@@ -1,0 +1,39 @@
+.anymol-controls {
+    position: absolute; z-index: 20;
+    left: calc(8px + var(--x, 0) * (100% - 16px)); top: calc(8px + var(--y, 0) * (100% - 16px));
+    transform: translate(calc(var(--x, 0) * -100%), calc(var(--y, 0) * -100%));
+    display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+    width: max-content; max-width: calc(100% - 16px); box-sizing: border-box; padding: 4px 6px 4px 3px;
+    border: 1px solid rgba(255, 255, 255, .16); border-radius: 10px;
+    background: rgba(32, 32, 32, .85); color: #fff; -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+    box-shadow: 0 4px 10px rgba(0, 0, 0, .2); font: 11px system-ui, -apple-system, sans-serif;
+    -webkit-user-select: none; user-select: none;
+}
+.anymol-controls[hidden] { display: none; }
+.anymol-controls > .anymol-handle {
+    align-self: stretch; width: 8px; border-radius: 4px; cursor: grab; touch-action: none;
+    background: radial-gradient(circle, rgba(255, 255, 255, .55) 1px, transparent 1.5px) center / 4px 4px;
+}
+.anymol-controls > .anymol-handle:hover { background-color: rgba(255, 255, 255, .12); }
+.anymol-controls button, .anymol-controls select, .anymol-controls input[type="number"] {
+    height: 24px; box-sizing: border-box; padding: 0 6px; border: 1px solid rgba(255, 255, 255, .18);
+    border-radius: 6px; background: rgba(255, 255, 255, .08); color: #fff; font-size: 11px;
+    font-weight: 600; cursor: pointer; line-height: 1; white-space: nowrap;
+}
+.anymol-controls button { display: inline-flex; align-items: center; justify-content: center; width: 24px; padding: 0; }
+.anymol-controls button svg[hidden] { display: none; }
+.anymol-controls button:not(:disabled):hover { background: rgba(255, 255, 255, .18); }
+.anymol-controls button[aria-pressed="true"] { background: rgba(86, 165, 99, .45); border-color: rgba(120, 200, 135, .6); }
+.anymol-controls.dragging, .anymol-controls.dragging * { cursor: grabbing; }
+.anymol-controls select { padding: 0 2px; }
+.anymol-controls label { display: flex; align-items: center; gap: 3px; margin-left: 2px; }
+.anymol-controls span { font-variant-numeric: tabular-nums; white-space: nowrap; opacity: .8; }
+.anymol-controls input[type="number"] {
+    box-sizing: content-box; height: 22px; padding: 0 4px; text-align: center;
+    font-variant-numeric: tabular-nums; cursor: text; appearance: textfield;
+}
+.anymol-controls input[type="number"]::-webkit-inner-spin-button,
+.anymol-controls input[type="number"]::-webkit-outer-spin-button { appearance: none; margin: 0; }
+.anymol-controls input[type="range"] { flex: 1 1 100px; width: 100px; min-width: 60px; margin: 0 2px; accent-color: #8ec5ff; cursor: pointer; }
+.anymol-controls :disabled { opacity: .5; cursor: default; }
+.anymol-viewer:has(.msp-layout-expanded) > .anymol-controls { position: fixed; z-index: 1001; }

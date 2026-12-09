@@ -1,0 +1,210 @@
+{
+  "name": "anymol",
+  "displayName": "Anymol",
+  "description": "Interactive 3D molecular structures and trajectories, powered by Mol*",
+  "version": "0.1.0",
+  "type": "module",
+  "publisher": "AliZaeim",
+  "license": "MIT",
+  "icon": "icon.png",
+  "homepage": "https://ali-zaeim.github.io/anymol/vscode/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ali-zaeim/anymol.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ali-zaeim/anymol/issues"
+  },
+  "galleryBanner": {
+    "color": "#0f172a",
+    "theme": "dark"
+  },
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "GROMACS .tpr files (which invoke external Python or GROMACS tools) are disabled in untrusted workspaces; all other structure, topology, and trajectory formats render inside the sandboxed webview.",
+      "restrictedConfigurations": [
+        "anymol.pythonPath",
+        "anymol.gmxPath"
+      ]
+    }
+  },
+  "categories": [
+    "Visualization",
+    "Other"
+  ],
+  "keywords": [
+    "molstar",
+    "molecular-visualization",
+    "pdb",
+    "mmcif",
+    "mdanalysis",
+    "trajectories",
+    "chemistry",
+    "structural-biology"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "customEditors": [
+      {
+        "viewType": "anymol.viewer",
+        "displayName": "Anymol 3D Viewer",
+        "priority": "default",
+        "selector": [
+          { "filenamePattern": "*.pdb" },
+          { "filenamePattern": "*.ent" },
+          { "filenamePattern": "*.pdbqt" },
+          { "filenamePattern": "*.pqr" },
+          { "filenamePattern": "*.cif" },
+          { "filenamePattern": "*.mmcif" },
+          { "filenamePattern": "*.mcif" },
+          { "filenamePattern": "*.bcif" },
+          { "filenamePattern": "*.gro" },
+          { "filenamePattern": "*.xyz" },
+          { "filenamePattern": "*.mol" },
+          { "filenamePattern": "*.sdf" },
+          { "filenamePattern": "*.sd" },
+          { "filenamePattern": "*.mol2" },
+          { "filenamePattern": "*.tpr" },
+          { "filenamePattern": "*.psf" },
+          { "filenamePattern": "*.prmtop" },
+          { "filenamePattern": "*.parm7" },
+          { "filenamePattern": "*.top" },
+          { "filenamePattern": "*.dcd" },
+          { "filenamePattern": "*.xtc" },
+          { "filenamePattern": "*.trr" },
+          { "filenamePattern": "*.nc" },
+          { "filenamePattern": "*.nctraj" }
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "command": "anymol.openPdb",
+        "category": "Anymol",
+        "title": "Open PDB ID..."
+      },
+      {
+        "command": "anymol.openPair",
+        "category": "Anymol",
+        "title": "Open Topology and Trajectory..."
+      },
+      {
+        "command": "anymol.loadTrajectory",
+        "category": "Anymol",
+        "title": "Load Trajectory...",
+        "icon": "$(play-circle)"
+      },
+      {
+        "command": "anymol.selectTopology",
+        "category": "Anymol",
+        "title": "Select Topology / Structure...",
+        "icon": "$(symbol-structure)"
+      },
+      {
+        "command": "anymol.openAsText",
+        "category": "Anymol",
+        "title": "Open as Text",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "anymol.openPreview",
+        "category": "Anymol",
+        "title": "Open in 3D Viewer",
+        "icon": "$(eye)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "anymol.loadTrajectory",
+          "when": "(activeCustomEditorId == 'anymol.viewer' || activeWebviewPanelId == 'anymol.pair') && anymol.canLoadTrajectory",
+          "group": "navigation@1"
+        },
+        {
+          "command": "anymol.selectTopology",
+          "when": "(activeCustomEditorId == 'anymol.viewer' || activeWebviewPanelId == 'anymol.pair') && anymol.canSelectTopology",
+          "group": "navigation@2"
+        },
+        {
+          "command": "anymol.openAsText",
+          "when": "activeCustomEditorId == 'anymol.viewer' && anymol.canOpenAsText",
+          "group": "navigation@3"
+        },
+        {
+          "command": "anymol.openPreview",
+          "when": "activeCustomEditorId != 'anymol.viewer' && resourceExtname =~ /^\\.(pdb|ent|pdbqt|pqr|cif|mmcif|mcif|gro|xyz|mol|sdf|sd|mol2|psf|prmtop|parm7|top)$/i",
+          "group": "navigation@1"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "anymol.openPair",
+          "when": "resourceExtname =~ /^\\.(pdb|ent|pdbqt|pqr|cif|mmcif|mcif|bcif|gro|xyz|mol|sdf|sd|mol2|tpr|psf|prmtop|parm7|top|dcd|xtc|trr|nc|nctraj|lammpstrj)$/i",
+          "group": "navigation@20"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "anymol.loadTrajectory",
+          "when": "anymol.canLoadTrajectory"
+        },
+        {
+          "command": "anymol.selectTopology",
+          "when": "anymol.canSelectTopology"
+        },
+        {
+          "command": "anymol.openAsText",
+          "when": "activeCustomEditorId == 'anymol.viewer' && anymol.canOpenAsText"
+        },
+        {
+          "command": "anymol.openPreview",
+          "when": "activeCustomEditorId != 'anymol.viewer' && resourceExtname =~ /^\\.(pdb|ent|pdbqt|pqr|cif|mmcif|mcif|gro|xyz|mol|sdf|sd|mol2|psf|prmtop|parm7|top)$/i"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Anymol",
+      "properties": {
+        "anymol.showPanels": {
+          "type": "boolean",
+          "default": false,
+          "description": "Start with Mol*'s sequence, state tree, structure tools, and log panels shown around the viewport."
+        },
+        "anymol.controls": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show Anymol's draggable trajectory playback bar."
+        },
+        "anymol.background": {
+          "type": "string",
+          "default": "theme",
+          "description": "Viewport background color: \"theme\" matches the active VS Code color theme, \"molstar\" uses Mol*'s default background (#FCFBF9), or specify a CSS color such as \"#112233\"."
+        },
+        "anymol.pythonPath": {
+          "type": "string",
+          "scope": "machine",
+          "default": "",
+          "description": "Optional path to a Python interpreter with MDAnalysis installed for reading GROMACS .tpr files."
+        },
+        "anymol.gmxPath": {
+          "type": "string",
+          "scope": "machine",
+          "default": "",
+          "description": "Optional path to the GROMACS 'gmx' executable used as a fallback when opening .tpr files."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "dev": "node build.mjs --watch",
+    "typecheck": "tsc -p tsconfig.json",
+    "vscode:prepublish": "node build.mjs --stage-licenses",
+    "package": "npx --yes @vscode/vsce package --no-dependencies"
+  }
+}

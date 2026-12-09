@@ -1,0 +1,142 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "anymol"
+dynamic = ["version"]
+description = "Interactive molecular structures and trajectories, powered by Mol* and anywidget"
+readme = "README.md"
+authors = [{ name = "Ali Zaeim", email = "mail@alizaeim.com" }]
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/LICENSE.molstar"]
+keywords = ["molstar", "anywidget", "molecular-visualization", "mdanalysis", "mdtraj", "trajectories", "marimo", "jupyter"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Framework :: Jupyter",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+  "Topic :: Scientific/Engineering :: Chemistry",
+  "Topic :: Scientific/Engineering :: Visualization",
+  "Typing :: Typed",
+]
+dependencies = ["anywidget>=0.9", "traitlets>=5"]
+
+[project.urls]
+Homepage = "https://github.com/ali-zaeim/anymol"
+Documentation = "https://ali-zaeim.github.io/anymol/"
+Repository = "https://github.com/ali-zaeim/anymol"
+Issues = "https://github.com/ali-zaeim/anymol/issues"
+Changelog = "https://github.com/ali-zaeim/anymol/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+mdanalysis = ["MDAnalysis>=2.8", "numpy"]
+mdtraj = ["mdtraj>=1.11", "numpy"]
+plotly = ["plotly>=6,<8"]
+all = ["MDAnalysis>=2.8", "mdtraj>=1.11", "numpy", "plotly>=6,<8"]
+
+[dependency-groups]
+dev = [
+  "pytest>=8",
+  "build>=1.2",
+  "MDAnalysisTests>=2.9",
+  "mdtraj>=1.11",
+  "marimo>=0.20",
+  "ruff>=0.15.20",
+  "ty",
+]
+notebooks = [
+  "jupyterlab>=4",
+  "marimo>=0.20",
+  "plotly>=6,<8",
+  "mdanalysis>=2.9,<3",
+  "mdanalysistests>=2.9,<3",
+  "mdtraj>=1.11",
+  "rdkit>=2024.3",
+]
+docs = [
+  "zensical>=0.1",
+  "mkdocstrings[python]>=0.29",
+  "ruff>=0.15.20",
+]
+
+[tool.hatch.version]
+path = "src/anymol/__init__.py"
+
+[tool.hatch.build]
+exclude = [
+  "**/__marimo__",
+  "**/.ipynb_checkpoints",
+  "**/__pycache__",
+  "/notebooks/.data",
+]
+artifacts = [
+  "/src/anymol/static/molstar.js",
+  "/src/anymol/static/molstar.css",
+]
+
+[tool.hatch.build.hooks.jupyter-builder]
+dependencies = ["hatch-jupyter-builder>=0.5.0"]
+build-function = "hatch_jupyter_builder.npm_builder"
+ensured-targets = [
+  "src/anymol/static/molstar.js",
+  "src/anymol/static/molstar.css",
+]
+skip-if-exists = [
+  "src/anymol/static/molstar.js",
+  "src/anymol/static/molstar.css",
+]
+
+[tool.hatch.build.hooks.jupyter-builder.build-kwargs]
+npm = "npm"
+build_cmd = "build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/anymol"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/src",
+  "/js",
+  "/tests",
+  "/docs",
+  "/notebooks",
+  "/licenses",
+  "/package.json",
+  "/package-lock.json",
+  "/tsconfig.json",
+  "/README.md",
+  "/CHANGELOG.md",
+  "/LICENSE",
+  "/THIRD_PARTY_NOTICES.md",
+  "/pyproject.toml",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = [
+  "ignore:DCDReader currently makes independent timesteps:DeprecationWarning:MDAnalysis\\.coordinates\\.DCD",
+  "ignore:Unknown masses are set to 0\\.0:PendingDeprecationWarning:MDAnalysis\\.guesser\\.default_guesser",
+  "ignore:Cannot write lock/offset file:UserWarning:MDAnalysis\\.coordinates\\.XDR",
+]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "D2", "D3", "D4"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/anymol/_*.py" = ["D"]
+"src/anymol/mdanalysis.py" = ["D"]
+"src/anymol/mdtraj.py" = ["D"]
+"tests/**" = ["D"]
+"notebooks/**" = ["D"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"

@@ -1,0 +1,9 @@
+**
+!package.json
+!README.md
+!icon.png
+!LICENSE
+!THIRD_PARTY_NOTICES.md
+!licenses/**
+!dist/**
+**/*.map

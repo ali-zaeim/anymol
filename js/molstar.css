@@ -1,0 +1,13 @@
+@import 'molstar/build/viewer/molstar.css';
+@import './controls.css';
+
+.anymol-viewer { max-width: 100%; box-sizing: border-box; position: relative; overflow: hidden; }
+.anymol-viewer.anymol-auto-height { aspect-ratio: 16 / 9; }
+.anymol-viewer:fullscreen { width: 100vw !important; height: 100vh !important; max-width: none !important; aspect-ratio: auto !important; }
+.anymol-viewer:-webkit-full-screen { width: 100vw !important; height: 100vh !important; max-width: none !important; aspect-ratio: auto !important; }
+.anymol-viewer:fullscreen .msp-plugin .msp-layout-standard { border: none; }
+.anymol-viewer:-webkit-full-screen .msp-plugin .msp-layout-standard { border: none; }
+.anymol-host { height: 100%; width: 100%; }
+.anymol-viewer.anymol-transparent:not(:fullscreen) .msp-plugin:not(:has(.msp-layout-expanded)),
+.anymol-viewer.anymol-transparent:not(:fullscreen) .msp-plugin:not(:has(.msp-layout-expanded)) .msp-viewport { background: transparent; }
+.anymol-viewer.anymol-transparent .msp-plugin .msp-layout-standard { border-color: transparent; }
