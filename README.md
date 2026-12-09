@@ -12,6 +12,10 @@
 
 Interactive 3D molecular structures and trajectories for **marimo**, **Jupyter**, and **VS Code**, powered by [Mol*](https://molstar.org) and [anywidget](https://anywidget.dev).
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/ali-zaeim/anymol/main/assets/salt-bridges-click-to-focus.gif" alt="Anymol LinkedView showing live MDAnalysis trajectory playback and click-to-focus salt-bridge distance curves in marimo" width="900">
+</p>
+
 ## Installation
 
 Requires Python 3.12+:
@@ -51,6 +55,10 @@ view
 ```
 
 Scene methods (`set_representations`, `set_colors`, `set_tooltips`, `set_measurements`, `set_interactions`, `focus`, `set_background`, `set_camera`, `set_scene`) update live views in place without resetting camera orientation. Capture and replay complete JSON-serializable scenes with `view.get_scene()` and `view.set_scene(...)`.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/ali-zaeim/anymol/main/assets/structure-interactions.png" alt="PDB 5G53 adenosine A2A receptor and NECA agonist binding pocket with non-covalent interactions and reactive marimo controls" width="820">
+</p>
 
 ## Trajectories
 
@@ -108,6 +116,10 @@ fig.update_layout(xaxis_title="Frame", yaxis_title="Radius of gyration (Å)")
 panel = LinkedView(fig, MolView.from_mdanalysis(u))
 panel
 ```
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/ali-zaeim/anymol/main/assets/linked-rmsd.png" alt="LinkedView pairing Plotly domain RMSD curves with live frame-tracking rings beside an adenylate kinase MD trajectory" width="900">
+</p>
 
 ## Documentation & Notebooks
 
