@@ -40,6 +40,7 @@ export class LoopbackFrameServer {
             }
             corsHeaders(res);
             res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+            res.setHeader('Access-Control-Max-Age', '86400');
             const requested = req.headers?.['access-control-request-headers'];
             if (typeof requested === 'string' && requested) {
                 res.setHeader('Access-Control-Allow-Headers', requested);
@@ -85,11 +86,34 @@ export class LoopbackFrameServer {
             res.end();
             return;
         }
-        if (req.destroyed || res.writableEnded) return;
+        const closeTarget = typeof res.on === 'function' ? res : req;
+        if (res.writableEnded || res.destroyed || (closeTarget === req && req.destroyed)) return;
 
-        void streamer.readCompactFrame(frameIndex).then(
+        const controller = new AbortController();
+        const isClosed = () => Boolean(
+            controller.signal.aborted
+            || res.writableEnded
+            || res.destroyed
+            || (closeTarget === req && req.destroyed),
+        );
+        const onClose = () => {
+            if (!res.writableEnded) controller.abort();
+        };
+        if (typeof closeTarget.on === 'function') {
+            closeTarget.on('close', onClose);
+        }
+        const detachClose = () => {
+            if (typeof closeTarget.off === 'function') {
+                closeTarget.off('close', onClose);
+            } else if (typeof closeTarget.removeListener === 'function') {
+                closeTarget.removeListener('close', onClose);
+            }
+        };
+
+        void streamer.readCompactFrame(frameIndex, controller.signal).then(
             encoded => {
-                if (req.destroyed || res.writableEnded) return;
+                detachClose();
+                if (isClosed()) return;
                 const bytes = Buffer.from(
                     encoded.data.buffer,
                     encoded.data.byteOffset,
@@ -108,7 +132,8 @@ export class LoopbackFrameServer {
                 res.end(bytes);
             },
             error => {
-                if (req.destroyed || res.writableEnded) return;
+                detachClose();
+                if (isClosed()) return;
                 const body = Buffer.from((error as Error | undefined)?.message || String(error), 'utf8');
                 corsHeaders(res);
                 res.setHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -128,7 +153,7 @@ export class LoopbackFrameServer {
                 const server = createServer((req, res) => this.handleRequest(req, res));
                 server.requestTimeout = 10_000;
                 server.headersTimeout = 10_000;
-                server.keepAliveTimeout = 5_000;
+                server.keepAliveTimeout = 60_000;
                 server.on('connection', socket => {
                     socket.setNoDelay(true);
                 });

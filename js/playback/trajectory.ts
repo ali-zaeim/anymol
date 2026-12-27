@@ -172,12 +172,38 @@ export class CoordinateProvider {
 export class CoordinateFrames {
     readonly atomCount: number;
     readonly ordering: ArrayLike<number> | undefined;
+    private readonly runs: Int32Array | null = null;
     banks: CoordinateFrame[] = [];
     active: CoordinateFrame | null = null;
 
     constructor(atomCount: number, ordering?: ArrayLike<number>) {
         this.atomCount = atomCount;
         this.ordering = ordering;
+        if (ordering && atomCount > 0) {
+            let runCount = 1;
+            for (let i = 1; i < atomCount; i++) {
+                if (ordering[i] !== ordering[i - 1] + 1) runCount++;
+            }
+            if (atomCount / runCount >= 64) {
+                const runs = new Int32Array(runCount * 3);
+                let dst = 0;
+                let src = ordering[0];
+                let w = 0;
+                for (let i = 1; i < atomCount; i++) {
+                    if (ordering[i] !== ordering[i - 1] + 1) {
+                        runs[w++] = dst;
+                        runs[w++] = src;
+                        runs[w++] = i - dst;
+                        dst = i;
+                        src = ordering[i];
+                    }
+                }
+                runs[w++] = dst;
+                runs[w++] = src;
+                runs[w++] = atomCount - dst;
+                this.runs = runs;
+            }
+        }
     }
 
     get(index: number, coordinates: Float32Array): CoordinateFrame {
@@ -188,7 +214,7 @@ export class CoordinateFrames {
                 time: { value: index, unit: 'step' },
                 x: coordinates.subarray(0, n),
                 y: coordinates.subarray(n, 2 * n),
-                z: coordinates.subarray(2 * n),
+                z: coordinates.subarray(2 * n, 3 * n),
                 xyzOrdering: { isIdentity: true, frozen: true },
             };
         }
@@ -201,17 +227,42 @@ export class CoordinateFrames {
                 time: { value: index, unit: 'step' },
                 x: buffer.subarray(0, n),
                 y: buffer.subarray(n, n * 2),
-                z: buffer.subarray(n * 2),
+                z: buffer.subarray(n * 2, n * 3),
                 xyzOrdering: { isIdentity: false, index: this.ordering, frozen: true },
             };
         } else {
             frame.time = { value: index, unit: 'step' };
         }
-        for (let i = 0; i < n; i++) {
-            const source = this.ordering[i];
-            frame.x[i] = coordinates[source];
-            frame.y[i] = coordinates[n + source];
-            frame.z[i] = coordinates[n * 2 + source];
+        const fx = frame.x;
+        const fy = frame.y;
+        const fz = frame.z;
+        const n2 = n * 2;
+        if (this.runs) {
+            const runs = this.runs;
+            for (let r = 0, rl = runs.length; r < rl; r += 3) {
+                const dst = runs[r];
+                const src = runs[r + 1];
+                const len = runs[r + 2];
+                fx.set(coordinates.subarray(src, src + len), dst);
+                fy.set(coordinates.subarray(n + src, n + src + len), dst);
+                fz.set(coordinates.subarray(n2 + src, n2 + src + len), dst);
+            }
+        } else if (n >= 65536) {
+            const ord = this.ordering;
+            const srcX = coordinates.subarray(0, n);
+            const srcY = coordinates.subarray(n, n2);
+            const srcZ = coordinates.subarray(n2, n * 3);
+            for (let i = 0; i < n; i++) fx[i] = srcX[ord[i]];
+            for (let i = 0; i < n; i++) fy[i] = srcY[ord[i]];
+            for (let i = 0; i < n; i++) fz[i] = srcZ[ord[i]];
+        } else {
+            const ord = this.ordering;
+            for (let i = 0; i < n; i++) {
+                const source = ord[i];
+                fx[i] = coordinates[source];
+                fy[i] = coordinates[n + source];
+                fz[i] = coordinates[n2 + source];
+            }
         }
         return frame;
     }

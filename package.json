@@ -7,7 +7,7 @@
     "test:browser": "node tests/run-browser.mjs",
     "dev": "npm run build -- --sourcemap=inline --watch=forever",
     "dev:vscode": "node vscode/build.mjs --watch",
-    "build": "esbuild js/molstar.ts js/molstar.css --bundle --minify --format=esm --outdir=src/anymol/static",
+    "build": "node js/tools/build.mjs",
     "build:vscode": "node vscode/build.mjs",
     "typecheck": "tsc && tsc -p vscode/tsconfig.json"
   },

@@ -311,7 +311,7 @@ export class TrajectoryPlayback {
 
     async observeDraw(backend: FrameBackend) {
         const canvas = backend.plugin.canvas3d;
-        if (!canvas || backend.disposed) return;
+        if (!canvas || !backend.ready || backend.disposed) return;
         const didDraw = canvas.didDraw as {
             isStopped?: boolean;
             subscribe(observer: (() => void) | { next(): void; complete(): void }): { unsubscribe(): void };
@@ -339,9 +339,12 @@ export class TrajectoryPlayback {
             sub = typeof didDraw.isStopped === 'boolean'
                 ? didDraw.subscribe({ next: onDraw, complete: finish })
                 : didDraw.subscribe(onDraw);
-            if (settled) sub.unsubscribe();
-            else backend.cancelDraw = finish;
-            canvas.requestDraw();
+            if (settled) {
+                sub.unsubscribe();
+            } else {
+                backend.cancelDraw = finish;
+                if (backend.ready && !backend.disposed) canvas.requestDraw();
+            }
         });
         if (!backend.disposed) backend.renderedFrame = backend.appliedFrame;
     }

@@ -1065,6 +1065,11 @@ class MolView(anywidget.AnyWidget):
             raise IndexError(f"Trajectory frame {frame} is out of range.")
         return self._frame_indices[frame]
 
+    def _release_frames_url(self) -> None:
+        if not self._frames_url_released and (url := self._source.get("frames_url")):
+            self._frames_url_released = True
+            _sources.release_url(url)
+
     def _read_served_frame(self, frame_part: str) -> Optional[memoryview]:
         try:
             frame = int(frame_part)
@@ -1073,17 +1078,23 @@ class MolView(anywidget.AnyWidget):
         if str(frame) != frame_part:
             raise IndexError(f"Trajectory frame {frame} is out of range.")
         source_frame = self._source_frame(frame)
+        provider = self._trajectory_provider
+        if provider is None:
+            return None
+        if getattr(provider, "lock_free", False):
+            coordinates = provider.served_frame(source_frame)
+            if coordinates is None:
+                with self._trajectory_lock:
+                    self._release_frames_url()
+                return None
+            return memoryview(coordinates).cast("B")
         with self._trajectory_lock:
             provider = self._trajectory_provider
             if provider is None:
                 return None
             coordinates = provider.served_frame(source_frame)
             if coordinates is None:
-                if not self._frames_url_released and (
-                    url := self._source.get("frames_url")
-                ):
-                    self._frames_url_released = True
-                    _sources.release_url(url)
+                self._release_frames_url()
                 return None
         return memoryview(coordinates).cast("B")
 
@@ -1169,14 +1180,15 @@ class MolView(anywidget.AnyWidget):
         """
         if (linked := getattr(self, "_active_linked_view", None)) is not None:
             linked.close()
+        if hasattr(self, "_source"):
+            _sources.release_files(self._source)
         if (lock := getattr(self, "_trajectory_lock", None)) is not None:
             with lock:
+                self._frames_url_released = True
                 provider, self._trajectory_provider = self._trajectory_provider, None
                 if provider is not None:
                     provider.close()
         self._library_atoms = None
-        if hasattr(self, "_source"):
-            _sources.release_files(self._source)
         super().close()
 
     def __repr__(self) -> str:

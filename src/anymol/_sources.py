@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import atexit
-import http.server
+import errno
 import os
 import pathlib
 import re
-import secrets
 import stat
+import sys
 import threading
 import urllib.parse
 import weakref
-from collections.abc import Callable, Mapping
-from typing import Any, Literal, Optional, TypedDict, Union
+from collections.abc import Buffer, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Literal, Optional, TypedDict, Union
 
 from ._scene import clean_error_text, molstar_names, validate_non_empty_string
+
+if TYPE_CHECKING:
+    import http.server
 
 _FORMAT_BY_SUFFIX = {
     ".pdb": "pdb",
@@ -45,6 +48,61 @@ _FORMAT_BY_SUFFIX = {
 _BINARY_FORMATS = {"bcif", "dcd", "xtc", "trr", "nctraj"}
 _MAX_INLINE_BYTES = 512 * 1024 * 1024
 _PDB_ID = re.compile(r"[0-9][a-z0-9]{3}|pdb_[0-9a-z]{8}")
+_HEADER_NAME_RE = re.compile(r"[A-Za-z0-9!#$%&'*+\-.^_`|~]+")
+_SENDMSG_FALLBACK_ERRNOS = frozenset(
+    code
+    for name in ("ENOSYS", "EOPNOTSUPP", "ENOTSUP", "EINVAL")
+    if (code := getattr(errno, name, None)) is not None
+)
+_EXPOSE_HEADERS = (
+    "X-Anymol-File, X-Anymol-Frame, X-Anymol-Error, "
+    "X-Anymol-Encoding, X-Anymol-Origin, X-Anymol-Scale"
+)
+_CORS_HEADERS = (
+    "Access-Control-Allow-Origin: *\r\n"
+    "Access-Control-Allow-Private-Network: true\r\n"
+    f"Access-Control-Expose-Headers: {_EXPOSE_HEADERS}\r\n"
+)
+_STATUS_REASONS = {
+    200: "OK",
+    204: "No Content",
+    400: "Bad Request",
+    404: "Not Found",
+    500: "Internal Server Error",
+}
+
+
+def _sanitize_request_headers(values: list[str] | None) -> Optional[str]:
+    if not values:
+        return None
+    names: list[str] = []
+    for value in values:
+        if "\r" in value or "\n" in value:
+            return None
+        for part in value.split(","):
+            name = part.strip(" \t")
+            if not name:
+                continue
+            if not _HEADER_NAME_RE.fullmatch(name):
+                return None
+            names.append(name)
+    return ", ".join(names) if names else None
+
+
+def _normalize_buffer(data: Buffer) -> bytes | memoryview:
+    if isinstance(data, bytes):
+        return data
+    mv = data if isinstance(data, memoryview) else memoryview(data)
+    if mv.nbytes == 0:
+        return b""
+    if not mv.c_contiguous:
+        return mv.tobytes()
+    if mv.format == "B" and mv.ndim == 1:
+        return mv
+    try:
+        return mv.cast("B")
+    except (TypeError, ValueError):
+        return mv.tobytes()
 
 
 class InlineFile(TypedDict):
@@ -99,6 +157,8 @@ type Source = (
 
 _lock = threading.RLock()
 _server: Optional[http.server.ThreadingHTTPServer] = None
+_server_cls: Optional[type[http.server.ThreadingHTTPServer]] = None
+_handler_cls: Optional[type[http.server.BaseHTTPRequestHandler]] = None
 _files: dict[str, pathlib.Path] = {}
 _streams: dict[str, Callable[[], Optional[Callable[[str], Any]]]] = {}
 
@@ -113,150 +173,251 @@ def _has_token(token: str) -> bool:
     return resolve is not None and resolve() is not None
 
 
-class _Handler(http.server.BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-    timeout = 10
+def _http_classes() -> tuple[
+    type[http.server.ThreadingHTTPServer],
+    type[http.server.BaseHTTPRequestHandler],
+]:
+    global _server_cls, _handler_cls
+    with _lock:
+        if _server_cls is not None and _handler_cls is not None:
+            return _server_cls, _handler_cls
 
-    def _cors(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Private-Network", "true")
-        self.send_header(
-            "Access-Control-Expose-Headers",
-            "X-Anymol-File, X-Anymol-Frame, X-Anymol-Error",
-        )
+        import http.server
+        import socketserver
 
-    def do_OPTIONS(self) -> None:
-        parts = urllib.parse.urlsplit(self.path).path.split("/")
-        token = parts[1] if len(parts) > 1 else ""
-        if not _has_token(token):
-            self._send_bytes(404, b"", cors=False)
-            return
-        try:
-            self.send_response(204)
-            self._cors()
-            self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
-            requested = self.headers.get("Access-Control-Request-Headers")
-            if requested:
-                self.send_header("Access-Control-Allow-Headers", requested)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-        except OSError:
-            self.close_connection = True
+        class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+            def server_bind(self) -> None:
+                socketserver.TCPServer.server_bind(self)
+                host, port = self.server_address[:2]
+                self.server_name = str(host)
+                self.server_port = int(port)
 
-    def do_GET(self) -> None:
-        if "content-length" in self.headers or "transfer-encoding" in self.headers:
-            self.close_connection = True
-            self._send_bytes(400, b"", cors=False)
-            return
-        parts = urllib.parse.urlsplit(self.path).path.split("/")
-        if len(parts) == 4 and parts[2] == "frames":
-            self._send_frame(parts[1], parts[3])
-        elif len(parts) == 3 and parts[1] and parts[2] == "file":
-            self._send_file(parts[1])
-        else:
-            self._send_bytes(404, b"", cors=False)
+            def handle_error(self, request: Any, client_address: Any) -> None:
+                if isinstance(
+                    sys.exception(),
+                    (ConnectionResetError, BrokenPipeError, ConnectionAbortedError),
+                ):
+                    return
+                super().handle_error(request, client_address)
 
-    def _send_bytes(
-        self,
-        status: int,
-        data: bytes | memoryview,
-        *,
-        cors: bool = True,
-        content_type: str = "application/octet-stream",
-        extra_headers: tuple[tuple[str, str], ...] = (),
-    ) -> None:
-        try:
-            self.send_response(status)
-            if cors:
-                self._cors()
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            for name, value in extra_headers:
-                self.send_header(name, value)
-            self.end_headers()
-            if len(data):
-                self.wfile.write(data)
-        except OSError:
-            self.close_connection = True
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            timeout = 10
+            disable_nagle_algorithm = True
 
-    def _send_frame(self, token: str, frame_part: str) -> None:
-        with _lock:
-            resolve = _streams.get(token)
-        reader = resolve() if resolve is not None else None
-        if reader is None:
-            self._send_bytes(404, b"", cors=False)
-            return
-        try:
-            payload = reader(frame_part)
-        except Exception as error:
-            self._send_bytes(
-                500,
-                clean_error_text(error).encode("utf-8"),
-                content_type="text/plain; charset=utf-8",
-                extra_headers=(("X-Anymol-Error", "1"),),
-            )
-            return
-        if payload is None:
-            self._send_bytes(404, b"")
-            return
-        self._send_bytes(200, payload, extra_headers=(("X-Anymol-Frame", "1"),))
+            def _cors(self) -> None:
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+                self.send_header("Access-Control-Expose-Headers", _EXPOSE_HEADERS)
 
-    def _send_file(self, token: str) -> None:
-        with _lock:
-            path = _files.get(token)
-        if path is None:
-            self._send_bytes(404, b"", cors=False)
-            return
-        file = None
-        try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-            file = os.fdopen(fd, "rb")
-        except OSError:
-            file = None
-        if file is None:
-            self._send_bytes(404, b"")
-            return
-        with file:
-            try:
-                st = os.fstat(file.fileno())
-                if not stat.S_ISREG(st.st_mode):
+            def do_OPTIONS(self) -> None:
+                if (
+                    "content-length" in self.headers
+                    or "transfer-encoding" in self.headers
+                ):
+                    self.close_connection = True
+                    self._send_bytes(400, b"", cors=False)
+                    return
+                parts = urllib.parse.urlsplit(self.path).path.split("/")
+                token = parts[1] if len(parts) > 1 else ""
+                if not _has_token(token):
+                    self._send_bytes(404, b"", cors=False)
+                    return
+                try:
+                    self.send_response(204)
+                    self._cors()
+                    self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+                    allowed = _sanitize_request_headers(
+                        self.headers.get_all("Access-Control-Request-Headers")
+                    )
+                    if allowed:
+                        self.send_header("Access-Control-Allow-Headers", allowed)
+                    if self.close_connection:
+                        self.send_header("Connection", "close")
+                    self.end_headers()
+                except OSError:
+                    self.close_connection = True
+
+            def do_GET(self) -> None:
+                if (
+                    "content-length" in self.headers
+                    or "transfer-encoding" in self.headers
+                ):
+                    self.close_connection = True
+                    self._send_bytes(400, b"", cors=False)
+                    return
+                parts = urllib.parse.urlsplit(self.path).path.split("/")
+                if len(parts) == 4 and parts[2] == "frames":
+                    self._send_frame(parts[1], parts[3])
+                elif len(parts) == 3 and parts[1] and parts[2] == "file":
+                    self._send_file(parts[1])
+                else:
+                    self._send_bytes(404, b"", cors=False)
+
+            def _send_bytes(
+                self,
+                status: int,
+                data: Buffer,
+                *,
+                cors: bool = True,
+                content_type: str = "application/octet-stream",
+                extra_headers: tuple[tuple[str, str], ...] = (),
+            ) -> None:
+                try:
+                    body = _normalize_buffer(data)
+                except (BufferError, TypeError, ValueError):
+                    self.close_connection = True
+                    return
+                body_len = len(body)
+                reason = _STATUS_REASONS.get(status)
+                if reason is None:
+                    reason = self.responses.get(status, ("",))[0]
+                connection = "Connection: close\r\n" if self.close_connection else ""
+                extra = (
+                    "".join(f"{name}: {value}\r\n" for name, value in extra_headers)
+                    if extra_headers
+                    else ""
+                )
+                header_bytes = (
+                    f"HTTP/1.1 {status} {reason}\r\n"
+                    f"{_CORS_HEADERS if cors else ''}"
+                    f"{connection}"
+                    f"Content-Type: {content_type}\r\n"
+                    f"Content-Length: {body_len}\r\n"
+                    "Cache-Control: no-store\r\n"
+                    f"{extra}\r\n"
+                ).encode("latin-1")
+                try:
+                    if body_len > 0 and hasattr(self.connection, "sendmsg"):
+                        body_view = (
+                            body if isinstance(body, memoryview) else memoryview(body)
+                        )
+                        buffers = [memoryview(header_bytes), body_view]
+                        remaining = len(header_bytes) + body_len
+                        sent = 0
+                        try:
+                            while remaining > 0:
+                                written = self.connection.sendmsg(buffers)
+                                if written <= 0:
+                                    raise OSError("short sendmsg")
+                                sent += written
+                                remaining -= written
+                                if remaining > 0:
+                                    advance = written
+                                    while buffers and advance >= len(buffers[0]):
+                                        advance -= len(buffers[0])
+                                        buffers.pop(0)
+                                    if buffers and advance > 0:
+                                        buffers[0] = buffers[0][advance:]
+                            return
+                        except (AttributeError, NotImplementedError):
+                            if sent > 0:
+                                self.close_connection = True
+                                raise
+                        except OSError as error:
+                            if sent > 0 or error.errno not in _SENDMSG_FALLBACK_ERRNOS:
+                                raise
+                    self.wfile.write(header_bytes)
+                    if body_len > 0:
+                        self.wfile.write(body)
+                except OSError:
+                    self.close_connection = True
+
+            def _send_frame(self, token: str, frame_part: str) -> None:
+                with _lock:
+                    resolve = _streams.get(token)
+                reader = resolve() if resolve is not None else None
+                if reader is None:
+                    self._send_bytes(404, b"", cors=False)
+                    return
+                try:
+                    raw_payload = reader(frame_part)
+                    payload = (
+                        None if raw_payload is None else _normalize_buffer(raw_payload)
+                    )
+                except Exception as error:
+                    self._send_bytes(
+                        500,
+                        clean_error_text(error).encode("utf-8"),
+                        content_type="text/plain; charset=utf-8",
+                        extra_headers=(("X-Anymol-Error", "1"),),
+                    )
+                    return
+                if payload is None:
                     self._send_bytes(404, b"")
                     return
-                if hasattr(os, "set_blocking"):
-                    os.set_blocking(file.fileno(), True)
-                size = st.st_size
-                self.send_response(200)
-                self._cors()
-                self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Length", str(size))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Anymol-File", "1")
-                self.end_headers()
-                if size > 0:
-                    sent = self.connection.sendfile(file, count=size)
-                    if sent < size:
-                        self.close_connection = True
-            except OSError:
-                self.close_connection = True
+                self._send_bytes(200, payload, extra_headers=(("X-Anymol-Frame", "1"),))
 
-    def log_message(self, format: str, *args: Any) -> None:
-        pass
+            def _send_file(self, token: str) -> None:
+                with _lock:
+                    path = _files.get(token)
+                if path is None:
+                    self._send_bytes(404, b"", cors=False)
+                    return
+                file = None
+                try:
+                    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+                    file = os.fdopen(fd, "rb")
+                except OSError:
+                    file = None
+                if file is None:
+                    self._send_bytes(404, b"")
+                    return
+                with file:
+                    try:
+                        st = os.fstat(file.fileno())
+                        if not stat.S_ISREG(st.st_mode):
+                            self._send_bytes(404, b"")
+                            return
+                        if hasattr(os, "set_blocking"):
+                            os.set_blocking(file.fileno(), True)
+                        size = st.st_size
+                        self.send_response(200)
+                        self._cors()
+                        if self.close_connection:
+                            self.send_header("Connection", "close")
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(size))
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("X-Anymol-File", "1")
+                        self.end_headers()
+                        if size > 0:
+                            sent = self.connection.sendfile(file, count=size)
+                            if sent < size:
+                                self.close_connection = True
+                    except OSError:
+                        self.close_connection = True
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+        _server_cls = _LoopbackHTTPServer
+        _handler_cls = _Handler
+        return _server_cls, _handler_cls
+
+
+def __getattr__(name: str) -> Any:
+    if name == "_Handler":
+        return _http_classes()[1]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _port() -> int:
     global _server
     with _lock:
         if _server is None:
-            _server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            server_cls, handler_cls = _http_classes()
+            _server = server_cls(("127.0.0.1", 0), handler_cls)
             _server.daemon_threads = True
             threading.Thread(
                 target=_server.serve_forever, name="anymol-files", daemon=True
             ).start()
-        return _server.server_address[1]
+        return int(_server.server_address[1])
 
 
 def serve_file(path: pathlib.Path) -> str:
+    import secrets
+
     token = secrets.token_urlsafe(24)
     port = _port()
     resolved = path.resolve()
@@ -266,6 +427,8 @@ def serve_file(path: pathlib.Path) -> str:
 
 
 def serve_frames(reader: Callable[[str], Any]) -> str:
+    import secrets
+
     token = secrets.token_urlsafe(24)
     port = _port()
 

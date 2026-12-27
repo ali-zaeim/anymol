@@ -20,6 +20,10 @@ export type WorkerRequest =
         readonly compact: boolean;
     }
     | {
+        readonly type: 'cancel';
+        readonly reqId: number;
+    }
+    | {
         readonly type: 'close';
         readonly reqId: number;
         readonly streamId: number;
@@ -67,12 +71,101 @@ function transferableBuffer(view: Float32Array | Uint16Array): ArrayBuffer {
     return buf.slice(view.byteOffset, view.byteOffset + view.byteLength);
 }
 
+const MAX_CONCURRENT_READS = 2;
+
 const port = parentPort;
 if (port) {
     const streams = new Map<number, TrajectoryStreamer>();
+    const readQueue: Extract<WorkerRequest, { type: 'read-frame' }>[] = [];
+    const queuedIds = new Set<number>();
+    const cancelled = new Set<number>();
+    const inFlight = new Map<number, AbortController>();
+    let activeReads = 0;
+
+    const drainReads = () => {
+        while (activeReads < MAX_CONCURRENT_READS && readQueue.length > 0) {
+            const job = readQueue.shift()!;
+            const { reqId, streamId, frameIndex, compact } = job;
+            queuedIds.delete(reqId);
+            if (cancelled.has(reqId)) {
+                cancelled.delete(reqId);
+                continue;
+            }
+            const streamer = streams.get(streamId);
+            if (!streamer) {
+                const reply: WorkerMessage = { type: 'error', reqId, message: 'Trajectory stream is closed.' };
+                port.postMessage(reply);
+                continue;
+            }
+            const controller = new AbortController();
+            inFlight.set(reqId, controller);
+            activeReads++;
+
+            const readPromise: Promise<EncodedFrame> = compact
+                ? streamer.readCompactFrame(frameIndex, controller.signal)
+                : streamer.readFrame(frameIndex).then(data => ({
+                    encoding: 'float32' as const,
+                    data,
+                    byteLength: data.byteLength,
+                }));
+
+            void readPromise.then(
+                encoded => {
+                    inFlight.delete(reqId);
+                    activeReads--;
+                    if (!controller.signal.aborted) {
+                        const buffer = transferableBuffer(encoded.data);
+                        const reply: WorkerMessage = encoded.encoding === 'uint16'
+                            ? {
+                                type: 'frame',
+                                reqId,
+                                encoding: 'uint16',
+                                buffer,
+                                origin: encoded.origin,
+                                scale: encoded.scale,
+                            }
+                            : {
+                                type: 'frame',
+                                reqId,
+                                encoding: 'float32',
+                                buffer,
+                            };
+                        port.postMessage(reply, [buffer]);
+                    }
+                    drainReads();
+                },
+                error => {
+                    inFlight.delete(reqId);
+                    activeReads--;
+                    if (!controller.signal.aborted) {
+                        const reply: WorkerMessage = {
+                            type: 'error',
+                            reqId,
+                            message: (error as Error | undefined)?.message || String(error),
+                            rangeError: error instanceof RangeError,
+                        };
+                        port.postMessage(reply);
+                    }
+                    drainReads();
+                },
+            );
+        }
+    };
 
     port.on('message', (msg: WorkerRequest) => {
         if (!msg || typeof msg !== 'object') return;
+
+        if (msg.type === 'cancel') {
+            const { reqId } = msg;
+            const active = inFlight.get(reqId);
+            if (active) {
+                active.abort();
+                inFlight.delete(reqId);
+            } else if (queuedIds.has(reqId)) {
+                cancelled.add(reqId);
+            }
+            return;
+        }
 
         if (msg.type === 'open') {
             const { reqId, streamId, filePath, format, initialIndexBudgetMs } = msg;
@@ -139,51 +232,9 @@ if (port) {
         }
 
         if (msg.type === 'read-frame') {
-            const { reqId, streamId, frameIndex, compact } = msg;
-            const streamer = streams.get(streamId);
-            if (!streamer) {
-                const reply: WorkerMessage = { type: 'error', reqId, message: 'Trajectory stream is closed.' };
-                port.postMessage(reply);
-                return;
-            }
-            const readPromise: Promise<EncodedFrame> = compact
-                ? streamer.readCompactFrame(frameIndex)
-                : streamer.readFrame(frameIndex).then(data => ({
-                    encoding: 'float32' as const,
-                    data,
-                    byteLength: data.byteLength,
-                }));
-
-            void readPromise.then(
-                encoded => {
-                    const buffer = transferableBuffer(encoded.data);
-                    const reply: WorkerMessage = encoded.encoding === 'uint16'
-                        ? {
-                            type: 'frame',
-                            reqId,
-                            encoding: 'uint16',
-                            buffer,
-                            origin: encoded.origin,
-                            scale: encoded.scale,
-                        }
-                        : {
-                            type: 'frame',
-                            reqId,
-                            encoding: 'float32',
-                            buffer,
-                        };
-                    port.postMessage(reply, [buffer]);
-                },
-                error => {
-                    const reply: WorkerMessage = {
-                        type: 'error',
-                        reqId,
-                        message: (error as Error | undefined)?.message || String(error),
-                        rangeError: error instanceof RangeError,
-                    };
-                    port.postMessage(reply);
-                },
-            );
+            queuedIds.add(msg.reqId);
+            readQueue.push(msg);
+            drainReads();
             return;
         }
 

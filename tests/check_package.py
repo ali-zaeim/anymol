@@ -28,6 +28,8 @@ MARKERS = ("src/anymol/py.typed",)
 LICENSES = ("LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/LICENSE.molstar")
 SDIST_REQUIRED = (
     "js/molstar.ts",
+    "js/tools/build.mjs",
+    "js/tools/esbuild-plugins.mjs",
     "js/tools/molstar-names.mjs",
     "js/tools/third-party-notices.mjs",
 )

@@ -6,6 +6,10 @@ import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as esbuild from 'esbuild';
+import {
+    glslMinifyPlugin,
+    lightweightMarkdownPlugin,
+} from './esbuild-plugins.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -98,6 +102,7 @@ export async function generateThirdPartyNotices() {
             metafile: true,
             format: 'esm',
             platform: 'browser',
+            plugins: [glslMinifyPlugin(), lightweightMarkdownPlugin()],
             logLevel: 'silent',
         }),
     ];
@@ -134,6 +139,10 @@ export async function generateThirdPartyNotices() {
                 format: 'esm',
                 platform: 'browser',
                 target: 'es2022',
+                plugins: [
+                    glslMinifyPlugin(),
+                    lightweightMarkdownPlugin(),
+                ],
                 logLevel: 'silent',
             }),
         );
@@ -214,7 +223,20 @@ export async function generateThirdPartyNotices() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-    const outdir = process.argv.find(arg => arg.startsWith('--outdir='))?.slice(9) ?? root;
+    let outdir = root;
+    const cliArgs = process.argv.slice(2);
+    for (let i = 0; i < cliArgs.length; i++) {
+        const arg = cliArgs[i];
+        if (arg === '--outdir') {
+            const next = cliArgs[++i];
+            if (!next) throw new Error('Missing value for --outdir');
+            outdir = resolve(next);
+        } else if (arg.startsWith('--outdir=')) {
+            const value = arg.slice('--outdir='.length);
+            if (!value) throw new Error('Missing value for --outdir=');
+            outdir = resolve(value);
+        }
+    }
     const content = await generateThirdPartyNotices();
     await writeFile(join(outdir, 'THIRD_PARTY_NOTICES.md'), content);
 }

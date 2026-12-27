@@ -914,3 +914,360 @@ def test_diverse_topologies_bfactors_and_packer_validation():
     assert np.allclose(dup_top["b_factors"], [0.0, 5.0, 5.0, 0.0])
     assert dup_view._library_atoms(obj_u.atoms[[1]]) == [1, 2]
     dup_view.close()
+
+
+def _amtp_header(data: bytes) -> dict:
+    magic, version, header_len = _HEADER.unpack_from(data, 0)
+    assert magic == b"AMTP" and version == 1
+    return json.loads(data[_HEADER.size : _HEADER.size + header_len].decode("utf-8"))
+
+
+def test_pack_topology_unl_optional_residx_scalar_charge_and_bond_order_merge():
+    default_bytes = pack_topology(atom_count=3)["data"]
+    default_header = _amtp_header(default_bytes)
+    assert default_header["strings"]["comp_ids"] == ["UNL"]
+    assert "residue_index" not in default_header["columns"]
+    assert "residue_index" not in default_header["scalars"]
+    assert unpack_topology(default_bytes)["comp_ids"] == ["UNL", "UNL", "UNL"]
+
+    int_chg_header = _amtp_header(
+        pack_topology(atom_count=3, formal_charges=[2, 2, 2])["data"]
+    )
+    assert int_chg_header["scalars"]["formal_charge"] == 2
+    assert "formal_charge" not in int_chg_header["columns"]
+
+    flt_chg_header = _amtp_header(
+        pack_topology(atom_count=2, formal_charges=[-1.0, -1.0])["data"]
+    )
+    assert flt_chg_header["scalars"]["formal_charge"] == -1
+    assert "formal_charge" not in flt_chg_header["columns"]
+
+    merged_double = unpack_topology(
+        pack_topology(atom_count=3, bonds=[(0, 1), (1, 0)], bond_orders=[1, 2])["data"]
+    )
+    assert merged_double["bonds"].tolist() == [[0, 1]]
+    assert merged_double["bond_orders"].tolist() == [2]
+
+    merged_aromatic = unpack_topology(
+        pack_topology(atom_count=3, bonds=[(0, 1), (1, 0)], bond_orders=[1, 15])["data"]
+    )
+    assert merged_aromatic["bonds"].tolist() == [[0, 1]]
+    assert merged_aromatic["bond_orders"].tolist() == [15]
+
+    merged_aromatic_beats_triple = unpack_topology(
+        pack_topology(
+            atom_count=3,
+            bonds=[(0, 1), (1, 0), (0, 1)],
+            bond_orders=[2, 15, 3],
+        )["data"]
+    )
+    assert merged_aromatic_beats_triple["bonds"].tolist() == [[0, 1]]
+    assert merged_aromatic_beats_triple["bond_orders"].tolist() == [15]
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_mdanalysis_mol2_nonbonds_element_inference_lammps_and_partial_bonds(tmp_path):
+    mda = pytest.importorskip("MDAnalysis")
+    np = pytest.importorskip("numpy")
+    df = pytest.importorskip("MDAnalysisTests.datafiles")
+    from MDAnalysis.coordinates.memory import MemoryReader
+
+    # 1. MOL2 "nc" and "du" non-bonds are filtered out while real bonds & orders survive.
+    mol2_path = tmp_path / "nonbonds.mol2"
+    mol2_path.write_text(
+        "@<TRIPOS>MOLECULE\n"
+        "test\n"
+        " 5 5 1 0 0\n"
+        "SMALL\n"
+        "USER_CHARGES\n\n"
+        "@<TRIPOS>ATOM\n"
+        " 1 C1 0.0 0.0 0.0 C.3 1 LIG 0.0\n"
+        " 2 C2 1.5 0.0 0.0 C.2 1 LIG 0.0\n"
+        " 3 O1 2.7 0.0 0.0 O.2 1 LIG 0.0\n"
+        " 4 N1 4.0 0.0 0.0 N.ar 1 LIG 0.0\n"
+        " 5 C3 5.3 0.0 0.0 C.ar 1 LIG 0.0\n"
+        "@<TRIPOS>BOND\n"
+        " 1 1 2 1\n"
+        " 2 2 3 2\n"
+        " 3 3 4 ar\n"
+        " 4 4 5 nc\n"
+        " 5 1 5 du\n",
+        encoding="utf-8",
+    )
+    u_mol2 = mda.Universe(str(mol2_path))
+    v_mol2 = MolView.from_mdanalysis(u_mol2, preload=True)
+    try:
+        top_mol2 = unpack_topology(v_mol2._source["model"]["data"])
+        assert top_mol2["bonds"].tolist() == [[0, 1], [1, 2], [2, 3]]
+        assert top_mol2["bond_orders"].tolist() == [1, 2, 15]
+    finally:
+        v_mol2.close()
+
+    # 2. EPW zero-mass virtual site stays "X" (not "P"), with and without an elements column.
+    u_opc = mda.Universe.empty(
+        4, n_residues=1, atom_resindex=np.zeros(4, dtype=int), trajectory=True
+    )
+    u_opc.add_TopologyAttr("names", ["O", "H1", "H2", "EPW"])
+    u_opc.add_TopologyAttr("resnames", ["OPC"])
+    u_opc.add_TopologyAttr("masses", [15.9994, 1.008, 1.008, 0.0])
+    u_opc.load_new(np.zeros((1, 4, 3), dtype=np.float32), format=MemoryReader)
+    v_opc = MolView.from_mdanalysis(u_opc, preload=True)
+    try:
+        assert unpack_topology(v_opc._source["model"]["data"])["elements"] == [
+            "O",
+            "H",
+            "H",
+            "X",
+        ]
+    finally:
+        v_opc.close()
+
+    u_opc.add_TopologyAttr("elements", ["O", "H", "H", ""])
+    v_opc_blank = MolView.from_mdanalysis(u_opc, preload=True)
+    try:
+        assert unpack_topology(v_opc_blank._source["model"]["data"])["elements"] == [
+            "O",
+            "H",
+            "H",
+            "X",
+        ]
+    finally:
+        v_opc_blank.close()
+
+    # 3. Context-aware element inference without an elements column: HEM.NA, NAD.N9A, CA/MN ions, MSE.SE, ALA.CA.
+    u_ctx = mda.Universe.empty(
+        6, n_residues=6, atom_resindex=np.arange(6, dtype=int), trajectory=True
+    )
+    u_ctx.add_TopologyAttr("resnames", ["HEM", "NAD", "CA", "MN", "MSE", "ALA"])
+    u_ctx.add_TopologyAttr("names", ["NA", "N9A", "CA", "MN", "SE", "CA"])
+    u_ctx.load_new(np.zeros((1, 6, 3), dtype=np.float32), format=MemoryReader)
+    v_ctx = MolView.from_mdanalysis(u_ctx, preload=True)
+    try:
+        assert unpack_topology(v_ctx._source["model"]["data"])["elements"] == [
+            "N",
+            "N",
+            "CA",
+            "MN",
+            "SE",
+            "C",
+        ]
+    finally:
+        v_ctx.close()
+
+    # 4. LAMMPS mass-based element inference (synthetic no-names universe + real LAMMPSdata2).
+    u_mass = mda.Universe.empty(
+        5, n_residues=1, atom_resindex=np.zeros(5, dtype=int), trajectory=True
+    )
+    u_mass.add_TopologyAttr("masses", [12.011, 15.999, 1.008, 22.990, 0.0])
+    u_mass.load_new(np.zeros((1, 5, 3), dtype=np.float32), format=MemoryReader)
+    v_mass = MolView.from_mdanalysis(u_mass, preload=True)
+    try:
+        assert unpack_topology(v_mass._source["model"]["data"])["elements"] == [
+            "C",
+            "O",
+            "H",
+            "NA",
+            "X",
+        ]
+    finally:
+        v_mass.close()
+
+    u_lmp = mda.Universe(df.LAMMPSdata2, format="DATA")
+    u_lmp.load_new(
+        np.zeros((1, u_lmp.atoms.n_atoms, 3), dtype=np.float32), format=MemoryReader
+    )
+    v_lmp = MolView.from_mdanalysis(u_lmp, preload=True)
+    try:
+        lmp_elems = set(unpack_topology(v_lmp._source["model"]["data"])["elements"])
+        assert {"C", "H", "N", "O"}.issubset(lmp_elems)
+        assert "" not in lmp_elems
+    finally:
+        v_lmp.close()
+
+    # 5. Partial bonds emit bonds_complete=False; complete bonds omit bonds_complete.
+    u_part = mda.Universe.empty(
+        5,
+        n_residues=2,
+        atom_resindex=np.array([0, 0, 0, 1, 1], dtype=int),
+        trajectory=True,
+    )
+    u_part.add_TopologyAttr("names", ["N", "CA", "C", "C1", "O1"])
+    u_part.add_TopologyAttr("resnames", ["ALA", "LIG"])
+    u_part.add_TopologyAttr("elements", ["N", "C", "C", "C", "O"])
+    u_part.add_bonds([(0, 1), (1, 2)])
+    u_part.load_new(np.zeros((1, 5, 3), dtype=np.float32), format=MemoryReader)
+    v_part = MolView.from_mdanalysis(u_part, preload=True)
+    try:
+        part_header = _amtp_header(v_part._source["model"]["data"])
+        assert part_header["bond_count"] == 2
+        assert part_header["bonds_complete"] is False
+    finally:
+        v_part.close()
+
+    u_part.add_bonds([(3, 4)])
+    v_full = MolView.from_mdanalysis(u_part, preload=True)
+    try:
+        full_header = _amtp_header(v_full._source["model"]["data"])
+        assert full_header["bond_count"] == 3
+        assert "bonds_complete" not in full_header
+    finally:
+        v_full.close()
+
+
+def test_amber_gaff_types_mass_crosscheck_and_sybyl_types():
+    mda = pytest.importorskip("MDAnalysis")
+    np = pytest.importorskip("numpy")
+    from MDAnalysis.coordinates.memory import MemoryReader
+
+    def build_typed_universe(names, types, masses=None, resname="LIG"):
+        n = len(types)
+        u = mda.Universe.empty(
+            n, n_residues=1, atom_resindex=np.zeros(n, dtype=int), trajectory=True
+        )
+        if names is not None:
+            u.add_TopologyAttr("names", names)
+        u.add_TopologyAttr("types", types)
+        u.add_TopologyAttr("resnames", [resname])
+        if masses is not None:
+            u.add_TopologyAttr("masses", masses)
+        u.load_new(np.zeros((1, n, 3), dtype=np.float32), format=MemoryReader)
+        return u
+
+    bogus_elements = {"NB", "CR", "NA", "CN", "CA", "CD", "OS", "HO", "HS"}
+
+    # Dotless AMBER/GAFF atom types with real organic masses must never resolve to
+    # heavy/rare-earth element homonyms (Nb/Cr/Na/Cn/Ca/Cd/Os/Ho/Hs).
+    amber_gaff_types = ["NB", "CR", "NA", "CN", "ca", "cd", "os", "ho", "hs"]
+    amber_gaff_masses = [
+        14.007,
+        12.011,
+        14.007,
+        12.011,
+        12.011,
+        12.011,
+        15.999,
+        1.008,
+        1.008,
+    ]
+    amber_gaff_names = ["N1", "C1", "N2", "C2", "C3", "C4", "O1", "H1", "H2"]
+    expected_organic = ["N", "C", "N", "C", "C", "C", "O", "H", "H"]
+
+    for names in (amber_gaff_names, None):
+        u_all = build_typed_universe(names, amber_gaff_types, amber_gaff_masses)
+        v_all = MolView.from_mdanalysis(u_all, preload=True)
+        try:
+            elems = unpack_topology(v_all._source["model"]["data"])["elements"]
+            assert elems == expected_organic
+            assert set(elems).isdisjoint(bogus_elements)
+        finally:
+            v_all.close()
+
+    # Uppercase-only dotless AMBER types in a non-polymer ligand are caught by the mass check.
+    u_upper = build_typed_universe(
+        ["N1", "C1", "N2", "C2"],
+        ["NB", "CR", "NA", "CN"],
+        [14.007, 12.011, 14.007, 12.011],
+    )
+    v_upper = MolView.from_mdanalysis(u_upper, preload=True)
+    try:
+        elems = unpack_topology(v_upper._source["model"]["data"])["elements"]
+        assert elems == ["N", "C", "N", "C"]
+        assert set(elems).isdisjoint(bogus_elements)
+    finally:
+        v_upper.close()
+
+    # Uniform single-type AMBER universe hits the scalar-encoded mass cross-check branch.
+    u_scalar = build_typed_universe(["N1", "N2"], ["NB", "NB"], [14.007, 14.007])
+    v_scalar = MolView.from_mdanalysis(u_scalar, preload=True)
+    try:
+        assert unpack_topology(v_scalar._source["model"]["data"])["elements"] == [
+            "N",
+            "N",
+        ]
+    finally:
+        v_scalar.close()
+
+    # Lowercase 2-letter GAFF types are rejected both with organic masses and without masses.
+    for masses in ([12.011, 12.011, 15.999, 1.008, 1.008], None):
+        u_gaff = build_typed_universe(
+            ["C1", "C2", "O1", "H1", "H2"],
+            ["ca", "cd", "os", "ho", "hs"],
+            masses,
+        )
+        v_gaff = MolView.from_mdanalysis(u_gaff, preload=True)
+        try:
+            elems = unpack_topology(v_gaff._source["model"]["data"])["elements"]
+            assert elems == ["C", "C", "O", "H", "H"]
+            assert set(elems).isdisjoint(bogus_elements)
+        finally:
+            v_gaff.close()
+
+    # Genuine SYBYL/MOL2 types (both dotted and dotless with matching masses) resolve accurately.
+    u_sybyl = build_typed_universe(
+        ["M1", "X1", "X2"],
+        ["FE", "P.3", "O.co2"],
+        [55.845, 30.974, 15.999],
+    )
+    v_sybyl = MolView.from_mdanalysis(u_sybyl, preload=True)
+    try:
+        assert unpack_topology(v_sybyl._source["model"]["data"])["elements"] == [
+            "FE",
+            "P",
+            "O",
+        ]
+    finally:
+        v_sybyl.close()
+
+    u_sybyl_bare = build_typed_universe(["M1", "M2"], ["FE", "ZN"], [55.845, 65.38])
+    v_sybyl_bare = MolView.from_mdanalysis(u_sybyl_bare, preload=True)
+    try:
+        assert unpack_topology(v_sybyl_bare._source["model"]["data"])["elements"] == [
+            "FE",
+            "ZN",
+        ]
+    finally:
+        v_sybyl_bare.close()
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_dcd_timeseries_does_not_desync_isolated_reader_cursor(monkeypatch):
+    mda = pytest.importorskip("MDAnalysis")
+    np = pytest.importorskip("numpy")
+    df = pytest.importorskip("MDAnalysisTests.datafiles")
+
+    u = mda.Universe(df.PSF, df.DCD)
+    expected = {frame: u.trajectory[frame].positions.copy() for frame in range(6)}
+    u.trajectory[0]
+
+    view = MolView.from_mdanalysis(u)
+    try:
+        source = view._trajectory_provider._source
+        # Prime `_last_isolated_frame = 2` so any cursor desync after `timeseries()`
+        # would cause `read_positions(3)` to erroneously `next(reader)` into frame 5.
+        np.testing.assert_array_equal(source.read_positions(2), expected[2])
+        assert type(source._reader).__name__ == "DCDReader"
+
+        timeseries_calls = 0
+        orig_timeseries = source._reader.timeseries
+
+        def spy_timeseries(*args, **kwargs):
+            nonlocal timeseries_calls
+            timeseries_calls += 1
+            return orig_timeseries(*args, **kwargs)
+
+        monkeypatch.setattr(source._reader, "timeseries", spy_timeseries)
+
+        batch = source.read_frames(range(0, 5, 2))
+        assert timeseries_calls == 1
+        assert source._last_isolated_frame is None
+        np.testing.assert_array_equal(
+            batch, np.stack([expected[0], expected[2], expected[4]])
+        )
+
+        # Sequential reads after `timeseries()` must match exact frame coordinates.
+        np.testing.assert_array_equal(source.read_positions(3), expected[3])
+        np.testing.assert_array_equal(source.read_positions(1), expected[1])
+        np.testing.assert_array_equal(source.read_positions(2), expected[2])
+        assert u.trajectory.frame == 0
+    finally:
+        view.close()

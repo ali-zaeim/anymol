@@ -425,7 +425,7 @@ class ViewerSession {
                     let registeredToken: string | null = null;
                     let pendingProgressCount = 0;
 
-                    const streamer = await this.streamerPool.open(trajUri.fsPath, trajInfo.format, {
+                    const openStreamer = () => this.streamerPool.open(trajUri.fsPath, trajInfo.format, {
                         onFrameCount: frameCount => {
                             if (registeredToken) {
                                 this.notifyStreamProgress(registeredToken, frameCount);
@@ -434,6 +434,63 @@ class ViewerSession {
                             }
                         },
                     });
+
+                    let streamer: Awaited<ReturnType<StreamerWorkerPool['open']>> = null;
+                    let precompiledTpr: { data: Uint8Array; format: string; binary: boolean } | null = null;
+
+                    if (modelInfo.publicFormat === 'tpr') {
+                        const pairAbort = new AbortController();
+                        const onParentAbort = () => pairAbort.abort();
+                        if (buildAbort.signal.aborted) {
+                            pairAbort.abort();
+                        } else {
+                            buildAbort.signal.addEventListener('abort', onParentAbort, { once: true });
+                        }
+                        const openedRef: { streamer: Awaited<ReturnType<StreamerWorkerPool['open']>> } = { streamer: null };
+                        let cleanupLateStreamer = false;
+                        let streamerUnsupported = false;
+                        try {
+                            const streamerPromise = openStreamer().then(
+                                s => {
+                                    if (cleanupLateStreamer) {
+                                        if (s) void s.close().catch(() => {});
+                                        return null;
+                                    }
+                                    openedRef.streamer = s;
+                                    if (!s) {
+                                        streamerUnsupported = true;
+                                        pairAbort.abort();
+                                    }
+                                    return s;
+                                },
+                                err => {
+                                    pairAbort.abort();
+                                    throw err;
+                                },
+                            );
+                            const tprPromise = compileStreamingTopology(
+                                modelUri.fsPath,
+                                'tpr',
+                                readToolOptions(pairAbort.signal),
+                            );
+                            const [s, compiled] = await Promise.all([streamerPromise, tprPromise]);
+                            streamer = s;
+                            precompiledTpr = compiled;
+                        } catch (err) {
+                            cleanupLateStreamer = true;
+                            if (openedRef.streamer) await openedRef.streamer.close().catch(() => {});
+                            if (streamerUnsupported && !buildAbort.signal.aborted) {
+                                streamer = null;
+                            } else {
+                                throw err;
+                            }
+                        } finally {
+                            buildAbort.signal.removeEventListener('abort', onParentAbort);
+                        }
+                    } else {
+                        streamer = await openStreamer();
+                    }
+
                     if (streamer) {
                         try {
                             if (!isCurrent()) {
@@ -441,7 +498,14 @@ class ViewerSession {
                                 return;
                             }
                             let modelWebview: WebviewFile;
-                            if (modelInfo.publicFormat === 'top' || modelInfo.publicFormat === 'tpr') {
+                            if (precompiledTpr) {
+                                modelWebview = inlineWebviewFile(
+                                    precompiledTpr.data,
+                                    modelInfo.name,
+                                    precompiledTpr.format,
+                                    precompiledTpr.binary,
+                                );
+                            } else if (modelInfo.publicFormat === 'top' || modelInfo.publicFormat === 'tpr') {
                                 const compiled = await compileStreamingTopology(
                                     modelUri.fsPath,
                                     modelInfo.publicFormat,

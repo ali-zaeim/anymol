@@ -4,7 +4,7 @@ import type { LociLabelProvider } from 'molstar/lib/mol-plugin-state/manager/loc
 import type { Expression } from 'molstar/lib/mol-script/language/expression';
 import { applyCameraState } from './camera.ts';
 import { applyColoring } from './coloring.ts';
-import { addMeasurement, clearMeasurements } from './measurements.ts';
+import { replaceMeasurements } from './measurements.ts';
 import { applyInteractions } from './noncovalent.ts';
 import type { RepresentationController } from './representations.ts';
 import { expressionMatchesNoAtoms, resolveAllLoci, selectionExpression, SelectionScriptError } from './selections.ts';
@@ -203,21 +203,27 @@ export class Scene {
         if (!config) return false;
         const isCurrent = () => session.active && this.getScene().representations === config;
         try {
-            let expressions: Expression[] = [];
+            const emptyIndices: number[] = [];
             const ready = await this.edit(async () => {
                 if (!session.active || !session.plugin.managers.structure.hierarchy.current.structures.length) {
                     return false;
                 }
-                expressions = config.items.map(spec => selectionExpression(spec.selection));
-                const synced = await session.representations.sync(config, () => session.active, expressions);
+                const expressions = config.items.map(spec => selectionExpression(spec.selection));
+                const synced = await session.representations.sync(
+                    config,
+                    () => session.active,
+                    expressions,
+                    emptyIndices,
+                );
                 if (synced && session.activeColors) session.dirtyColors = true;
                 return synced;
             });
             if (ready && isCurrent()) {
                 this.setRepresentationError(session, '');
-                this.report(session, 'representations', unmatched(session.plugin, config.items.map(
-                    (item, index) => [`representations[${index}]["selection"]`, item.selection, expressions[index]],
-                )));
+                this.report(session, 'representations', emptyIndices.flatMap(index => {
+                    const sel = config.items[index].selection;
+                    return sel === 'all' ? [] : [formatUnmatched(`representations[${index}]["selection"]`, sel)];
+                }));
                 return true;
             }
         } catch (error) {
@@ -238,14 +244,15 @@ export class Scene {
         const colors = this.take(session, 'colors');
         if (!colors) return;
         await this.editScene(session, 'colors', async () => {
-            const expressions = await applyColoring(session.plugin, colors);
+            const emptyIndices = await applyColoring(session.plugin, colors);
             session.dirtyColors = false;
             session.activeColors = colors.items.length || colors.non_selected_color !== null
                 ? { items: colors.items, non_selected_color: colors.non_selected_color }
                 : null;
-            return unmatched(session.plugin, colors.items.map(
-                (entry, index) => [`colors[${index}]["selection"]`, entry.selection, expressions[index]],
-            ));
+            return emptyIndices.flatMap(index => {
+                const sel = colors.items[index].selection;
+                return sel === 'all' ? [] : [formatUnmatched(`colors[${index}]["selection"]`, sel)];
+            });
         });
     }
 
@@ -330,20 +337,21 @@ export class Scene {
         const measurements = this.take(session, 'measurements');
         if (!measurements) return;
         await this.editScene(session, 'measurements', async () => {
-            await clearMeasurements(session.plugin);
             const problems: string[] = [];
-            for (const [index, item] of measurements.items.entries()) {
-                if (!session.active) break;
-                try {
-                    const emptyPoints = await addMeasurement(session.plugin, item);
+            await replaceMeasurements(
+                session.plugin,
+                measurements.items,
+                () => session.active,
+                (index, item, emptyPoints) => {
                     for (const point of emptyPoints) {
                         const sel = item.selections[point];
                         if (sel !== 'all') problems.push(formatUnmatched(measurementPath(item, index, point), sel));
                     }
-                } catch (error) {
+                },
+                error => {
                     problems.push(...scriptProblems(error));
-                }
-            }
+                },
+            );
             return problems;
         });
     }

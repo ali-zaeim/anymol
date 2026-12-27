@@ -47,13 +47,13 @@ export interface TrajectoryStreamer {
     readonly frameCount: number;
     readonly indexingDone: Promise<number>;
     readFrame(frameIndex: number): Promise<Float32Array>;
-    readCompactFrame(frameIndex: number): Promise<EncodedFrame>;
+    readCompactFrame(frameIndex: number, signal?: AbortSignal): Promise<EncodedFrame>;
     close(): Promise<void>;
 }
 
-function asFloat32Encoded(readFrame: (frameIndex: number) => Promise<Float32Array>) {
-    return async (frameIndex: number): Promise<EncodedFrame> => {
-        const data = await readFrame(frameIndex);
+function asFloat32Encoded(readFrame: (frameIndex: number, signal?: AbortSignal) => Promise<Float32Array>) {
+    return async (frameIndex: number, signal?: AbortSignal): Promise<EncodedFrame> => {
+        const data = await readFrame(frameIndex, signal);
         return { encoding: 'float32', data, byteLength: data.byteLength };
     };
 }
@@ -123,24 +123,41 @@ class GrowableUint32 {
     }
 }
 
-function createScratchPool() {
-    let saved: Uint8Array | null = null;
-    let inUse = false;
+const MAX_SCRATCH_SLOTS = 4;
+
+function createScratchPool(maxSlots = MAX_SCRATCH_SLOTS, maxTotalBytes = MAX_RETAINED_SCRATCH_BYTES) {
+    const free: Buffer[] = [];
+    let retainedBytes = 0;
     return {
         acquire(byteLength: number) {
-            if (!inUse && byteLength <= MAX_RETAINED_SCRATCH_BYTES) {
-                inUse = true;
-                if (!saved || saved.byteLength < byteLength) {
-                    saved = new Uint8Array(byteLength);
+            let bestIdx = -1;
+            let bestLen = Infinity;
+            for (let i = 0; i < free.length; i++) {
+                const len = free[i].byteLength;
+                if (len >= byteLength && len < bestLen) {
+                    bestIdx = i;
+                    bestLen = len;
                 }
-                return {
-                    buf: saved.subarray(0, byteLength),
-                    release() {
-                        inUse = false;
-                    },
-                };
             }
-            return { buf: new Uint8Array(byteLength), release() {} };
+            let backing: Buffer;
+            if (bestIdx >= 0) {
+                backing = free.splice(bestIdx, 1)[0];
+                retainedBytes -= backing.byteLength;
+            } else {
+                backing = Buffer.allocUnsafeSlow(byteLength);
+            }
+            let released = false;
+            return {
+                buf: backing.subarray(0, byteLength),
+                release() {
+                    if (released) return;
+                    released = true;
+                    if (free.length < maxSlots && retainedBytes + backing.byteLength <= maxTotalBytes) {
+                        free.push(backing);
+                        retainedBytes += backing.byteLength;
+                    }
+                },
+            };
         },
     };
 }
@@ -221,13 +238,18 @@ async function createProgressiveScan(cfg: ProgressiveIndexConfig) {
     let scanFinished = false;
     const waiters = new Set<() => void>();
     const wakeWaiters = () => {
+        if (waiters.size === 0) return;
         for (const fn of [...waiters]) fn();
     };
 
     const startAt = performance.now();
+    let initSteps = 0;
     while (!closed && await cfg.step()) {
-        if (cfg.count() >= 2 && performance.now() - startAt >= cfg.budgetMs && cfg.hasMore()) {
-            break;
+        initSteps++;
+        if (cfg.count() >= 2 && (cfg.budgetMs <= 0 || (initSteps & 7) === 0)) {
+            if (performance.now() - startAt >= cfg.budgetMs && cfg.hasMore()) {
+                break;
+            }
         }
     }
     if (cfg.count() === 0) {
@@ -242,13 +264,16 @@ async function createProgressiveScan(cfg: ProgressiveIndexConfig) {
         }
         return (async () => {
             let lastNotify = performance.now();
+            let bgSteps = 0;
             try {
                 while (!closed && await cfg.step()) {
-                    wakeWaiters();
-                    const now = performance.now();
-                    if (cfg.onFrameCount && now - lastNotify >= PROGRESS_NOTIFY_INTERVAL_MS) {
-                        lastNotify = now;
-                        cfg.onFrameCount(cfg.count(), false);
+                    if (waiters.size > 0) wakeWaiters();
+                    if (cfg.onFrameCount && (++bgSteps & 7) === 0) {
+                        const now = performance.now();
+                        if (now - lastNotify >= PROGRESS_NOTIFY_INTERVAL_MS) {
+                            lastNotify = now;
+                            cfg.onFrameCount(cfg.count(), false);
+                        }
                     }
                 }
             } catch {
@@ -267,22 +292,31 @@ async function createProgressiveScan(cfg: ProgressiveIndexConfig) {
     return {
         isClosed: () => closed,
         startBackground,
-        async ensureFrame(frameIndex: number): Promise<void> {
+        async ensureFrame(frameIndex: number, signal?: AbortSignal): Promise<void> {
+            if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
             if (closed) throw new Error('Trajectory stream is closed.');
             if (!Number.isSafeInteger(frameIndex) || frameIndex < 0) {
                 throw new RangeError(`${cfg.kindLabel} frame ${frameIndex} out of range [0, ${cfg.count()}).`);
             }
             while (!closed && !scanFinished && frameIndex >= cfg.count()) {
-                await new Promise<void>(resolve => {
+                if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
+                await new Promise<void>((resolve, reject) => {
                     const check = () => {
                         if (closed || scanFinished || frameIndex < cfg.count()) {
                             waiters.delete(check);
+                            signal?.removeEventListener('abort', onAbort);
                             resolve();
                         }
                     };
+                    const onAbort = () => {
+                        waiters.delete(check);
+                        reject(new Error('Trajectory frame read aborted.'));
+                    };
                     waiters.add(check);
+                    signal?.addEventListener('abort', onAbort, { once: true });
                 });
             }
+            if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
             if (closed) throw new Error('Trajectory stream is closed.');
             assertValidFrameIndex(cfg.kindLabel, frameIndex, cfg.count());
         },
@@ -312,6 +346,27 @@ const XTC_MAGIC_INTS = new Uint32Array([
     832255, 1048576, 1321122, 1664510, 2097152, 2642245, 3329021,
     4194304, 5284491, 6658042, 8388607, 10568983, 13316085, 16777216,
 ]);
+
+const XTC_INV_UP = new Float64Array(XTC_MAGIC_INTS.length);
+{
+    const buf = new ArrayBuffer(8);
+    const f64 = new Float64Array(buf);
+    const u64 = new BigUint64Array(buf);
+    for (let i = XTC_FIRST_IDX; i < XTC_MAGIC_INTS.length; i++) {
+        const d = XTC_MAGIC_INTS[i];
+        f64[0] = 1.0 / d;
+        if ((d & (d - 1)) !== 0) u64[0] = u64[0] + 1n;
+        XTC_INV_UP[i] = f64[0];
+    }
+}
+
+const XTC_RUN_STEPS = new Uint8Array(32);
+const XTC_IS_SMALLER_LUT = new Int8Array(32);
+for (let r = 0; r < 32; r++) {
+    const rem = r % 3;
+    XTC_RUN_STEPS[r] = (r - rem) / 3;
+    XTC_IS_SMALLER_LUT[r] = rem - 1;
+}
 
 export function sizeOfInt(size: number): number {
     let num = 1;
@@ -354,15 +409,712 @@ export function sizeOfInts(numOfInts: number, sizes: readonly number[]): number 
     return numOfBits + numOfBytes * 8;
 }
 
+function readWordBits(u32: Uint32Array, bitPos: number, nBits: number): number {
+    const wi = bitPos >>> 5;
+    const bo = bitPos & 31;
+    const w = bo === 0 ? u32[wi] : ((u32[wi] << bo) | (u32[wi + 1] >>> (32 - bo)));
+    return (w >>> (32 - nBits)) >>> 0;
+}
+
+function rearrangeLe32(raw: number, nBits: number): number {
+    if (nBits <= 8) return raw;
+    if (nBits <= 16) {
+        const k = nBits - 8;
+        return ((raw >>> k) | ((raw & ((1 << k) - 1)) << 8)) >>> 0;
+    }
+    if (nBits <= 24) {
+        const k = nBits - 16;
+        return ((raw >>> (k + 8)) | (((raw >>> k) & 0xff) << 8) | ((raw & ((1 << k) - 1)) << 16)) >>> 0;
+    }
+    const k = nBits - 24;
+    return (
+        (raw >>> (k + 16))
+        | (((raw >>> (k + 8)) & 0xff) << 8)
+        | (((raw >>> k) & 0xff) << 16)
+        | ((raw & ((1 << k) - 1)) << 24)
+    ) >>> 0;
+}
+
+function decodeXtcLoopCompactWord(
+    u32: Uint32Array,
+    bytecnt: number,
+    natoms: number,
+    minx: number,
+    miny: number,
+    minz: number,
+    sizeY: number,
+    sizeZ: number,
+    bitsize: number,
+    bitsizeX: number,
+    bitsizeY: number,
+    bitsizeZ: number,
+    smallidx: number,
+    u16Out: Uint16Array,
+): number {
+    const natoms2 = natoms * 2;
+    let bitPos = 0;
+    const totalBits = bytecnt * 8;
+    let tmpIdx = smallidx - 1;
+    if (XTC_FIRST_IDX > tmpIdx) tmpIdx = XTC_FIRST_IDX;
+    let smaller = XTC_MAGIC_INTS[tmpIdx] >>> 1;
+    let smallnum = XTC_MAGIC_INTS[smallidx] >>> 1;
+    let sizeSmall = XTC_MAGIC_INTS[smallidx];
+    let invSmall = XTC_INV_UP[smallidx];
+    const bsLow = bitsize > 32 ? bitsize - 32 : 0;
+    const bsLowShift = 32 - bsLow;
+    let intBytes: Uint8Array | null = null;
+
+    let c0 = 0, c1 = 0, c2 = 0;
+    let p0 = 0, p1 = 0, p2 = 0;
+    let lfp = 0;
+    let runSteps = 0;
+    let i = 0;
+    let oob = 0;
+
+    while (i < natoms) {
+        if (bitsize > 32 && bitsize <= 53) {
+            const wi = bitPos >>> 5;
+            const bo = bitPos & 31;
+            const w0 = (bo === 0 ? u32[wi] : ((u32[wi] << bo) | (u32[wi + 1] >>> (32 - bo)))) >>> 0;
+            bitPos += 32;
+            const lo = ((w0 >>> 24) | ((w0 >>> 8) & 0xff00) | ((w0 << 8) & 0xff0000) | (w0 << 24)) >>> 0;
+            const wi2 = bitPos >>> 5;
+            const bo2 = bitPos & 31;
+            const w1 = bo2 === 0 ? u32[wi2] : ((u32[wi2] << bo2) | (u32[wi2 + 1] >>> (32 - bo2)));
+            const hi = rearrangeLe32((w1 >>> bsLowShift) >>> 0, bsLow);
+            bitPos += bsLow;
+            const val = hi * TWO_POW_32 + lo;
+            const q2 = Math.floor(val / sizeZ);
+            c2 = val - q2 * sizeZ;
+            const q1 = Math.floor(q2 / sizeY);
+            c1 = q2 - q1 * sizeY;
+            c0 = q1;
+        } else if (bitsize > 0 && bitsize <= 32) {
+            const wi = bitPos >>> 5;
+            const bo = bitPos & 31;
+            const w = bo === 0 ? u32[wi] : ((u32[wi] << bo) | (u32[wi + 1] >>> (32 - bo)));
+            const val = rearrangeLe32((w >>> (32 - bitsize)) >>> 0, bitsize);
+            bitPos += bitsize;
+            const q2 = (val / sizeZ) >>> 0;
+            c2 = val - q2 * sizeZ;
+            const q1 = (q2 / sizeY) >>> 0;
+            c1 = q2 - q1 * sizeY;
+            c0 = q1;
+        } else if (bitsize === 0) {
+            if (bitPos + bitsizeX + bitsizeY + bitsizeZ > totalBits) {
+                throw new Error('Truncated XTC compressed bitstream.');
+            }
+            c0 = readWordBits(u32, bitPos, bitsizeX);
+            bitPos += bitsizeX;
+            c1 = readWordBits(u32, bitPos, bitsizeY);
+            bitPos += bitsizeY;
+            c2 = readWordBits(u32, bitPos, bitsizeZ);
+            bitPos += bitsizeZ;
+        } else {
+            if (bitPos + bitsize > totalBits) {
+                throw new Error('Truncated XTC compressed bitstream.');
+            }
+            intBytes ??= new Uint8Array(16);
+            let rem = bitsize;
+            let nBytes = 0;
+            while (rem > 8) {
+                intBytes[nBytes++] = readWordBits(u32, bitPos, 8);
+                bitPos += 8;
+                rem -= 8;
+            }
+            if (rem > 0) {
+                intBytes[nBytes++] = readWordBits(u32, bitPos, rem);
+                bitPos += rem;
+            }
+            let num = 0;
+            for (let j = nBytes - 1; j >= 0; j--) {
+                num = num * 256 + intBytes[j];
+                const t = Math.floor(num / sizeZ);
+                intBytes[j] = t;
+                num -= t * sizeZ;
+            }
+            c2 = num;
+            num = 0;
+            for (let j = nBytes - 1; j >= 0; j--) {
+                num = num * 256 + intBytes[j];
+                const t = Math.floor(num / sizeY);
+                intBytes[j] = t;
+                num -= t * sizeY;
+            }
+            c1 = num;
+            c0 = (intBytes[0] | (intBytes[1] << 8) | (intBytes[2] << 16) | (intBytes[3] << 24)) >>> 0;
+        }
+        if (bitPos > totalBits) throw new Error('Truncated XTC compressed bitstream.');
+
+        i++;
+        c0 += minx;
+        c1 += miny;
+        c2 += minz;
+        p0 = c0;
+        p1 = c1;
+        p2 = c2;
+
+        const fwi = bitPos >>> 5;
+        const fbo = bitPos & 31;
+        const fw = fbo === 0 ? u32[fwi] : ((u32[fwi] << fbo) | (u32[fwi + 1] >>> (32 - fbo)));
+        let isSmaller = 0;
+        if ((fw & 0x80000000) !== 0) {
+            bitPos += 6;
+            const bits5 = (fw >>> 26) & 0x1f;
+            runSteps = XTC_RUN_STEPS[bits5];
+            isSmaller = XTC_IS_SMALLER_LUT[bits5];
+        } else {
+            bitPos += 1;
+        }
+        if (bitPos > totalBits) throw new Error('Truncated XTC compressed bitstream.');
+
+        if (runSteps > 0) {
+            if (lfp + 1 + runSteps > natoms) {
+                throw new Error('Corrupted XTC run length exceeds atom count.');
+            }
+            if (bitPos + runSteps * smallidx > totalBits) {
+                throw new Error('Truncated XTC compressed bitstream.');
+            }
+            if (smallidx <= 32) {
+                const shift32 = 32 - smallidx;
+                for (let k = 0; k < runSteps; k++) {
+                    const swi = bitPos >>> 5;
+                    const sbo = bitPos & 31;
+                    const sw = sbo === 0 ? u32[swi] : ((u32[swi] << sbo) | (u32[swi + 1] >>> (32 - sbo)));
+                    const raw = (sw >>> shift32) >>> 0;
+                    bitPos += smallidx;
+                    let val: number;
+                    if (smallidx <= 16) {
+                        if (smallidx <= 8) {
+                            val = raw;
+                        } else {
+                            const r = smallidx - 8;
+                            val = ((raw >>> r) | ((raw & ((1 << r) - 1)) << 8)) >>> 0;
+                        }
+                    } else if (smallidx <= 24) {
+                        const r = smallidx - 16;
+                        val = ((raw >>> (r + 8)) | (((raw >>> r) & 0xff) << 8) | ((raw & ((1 << r) - 1)) << 16)) >>> 0;
+                    } else {
+                        const r = smallidx - 24;
+                        val = (
+                            (raw >>> (r + 16))
+                            | (((raw >>> (r + 8)) & 0xff) << 8)
+                            | (((raw >>> r) & 0xff) << 16)
+                            | ((raw & ((1 << r) - 1)) << 24)
+                        ) >>> 0;
+                    }
+                    const q2 = (val * invSmall) >>> 0;
+                    c2 = val - q2 * sizeSmall;
+                    const q1 = (q2 * invSmall) >>> 0;
+                    c1 = q2 - q1 * sizeSmall;
+                    c0 = q1;
+                    i++;
+                    c0 += p0 - smallnum;
+                    c1 += p1 - smallnum;
+                    c2 += p2 - smallnum;
+                    if (k === 0) {
+                        let tmp = c0; c0 = p0; p0 = tmp;
+                        tmp = c1; c1 = p1; p1 = tmp;
+                        tmp = c2; c2 = p2; p2 = tmp;
+                        const sx = p0 - minx, sy = p1 - miny, sz = p2 - minz;
+                        oob |= sx | sy | sz | (65535 - sx) | (65535 - sy) | (65535 - sz);
+                        u16Out[lfp] = sx;
+                        u16Out[lfp + natoms] = sy;
+                        u16Out[lfp + natoms2] = sz;
+                        lfp++;
+                    } else {
+                        p0 = c0;
+                        p1 = c1;
+                        p2 = c2;
+                    }
+                    const sx = c0 - minx, sy = c1 - miny, sz = c2 - minz;
+                    oob |= sx | sy | sz | (65535 - sx) | (65535 - sy) | (65535 - sz);
+                    u16Out[lfp] = sx;
+                    u16Out[lfp + natoms] = sy;
+                    u16Out[lfp + natoms2] = sz;
+                    lfp++;
+                }
+            } else if (smallidx <= 53) {
+                const rem = smallidx - 32;
+                const remShift = 32 - rem;
+                for (let k = 0; k < runSteps; k++) {
+                    const swi = bitPos >>> 5;
+                    const sbo = bitPos & 31;
+                    const w0 = (sbo === 0 ? u32[swi] : ((u32[swi] << sbo) | (u32[swi + 1] >>> (32 - sbo)))) >>> 0;
+                    bitPos += 32;
+                    const lo = ((w0 >>> 24) | ((w0 >>> 8) & 0xff00) | ((w0 << 8) & 0xff0000) | (w0 << 24)) >>> 0;
+                    const swi2 = bitPos >>> 5;
+                    const sbo2 = bitPos & 31;
+                    const w1 = sbo2 === 0 ? u32[swi2] : ((u32[swi2] << sbo2) | (u32[swi2 + 1] >>> (32 - sbo2)));
+                    const hi = rearrangeLe32((w1 >>> remShift) >>> 0, rem);
+                    bitPos += rem;
+                    const val = hi * TWO_POW_32 + lo;
+                    const q2 = Math.floor(val / sizeSmall);
+                    c2 = val - q2 * sizeSmall;
+                    const q1 = Math.floor(q2 / sizeSmall);
+                    c1 = q2 - q1 * sizeSmall;
+                    c0 = q1;
+                    i++;
+                    c0 += p0 - smallnum;
+                    c1 += p1 - smallnum;
+                    c2 += p2 - smallnum;
+                    if (k === 0) {
+                        let tmp = c0; c0 = p0; p0 = tmp;
+                        tmp = c1; c1 = p1; p1 = tmp;
+                        tmp = c2; c2 = p2; p2 = tmp;
+                        const sx = p0 - minx, sy = p1 - miny, sz = p2 - minz;
+                        oob |= sx | sy | sz | (65535 - sx) | (65535 - sy) | (65535 - sz);
+                        u16Out[lfp] = sx;
+                        u16Out[lfp + natoms] = sy;
+                        u16Out[lfp + natoms2] = sz;
+                        lfp++;
+                    } else {
+                        p0 = c0;
+                        p1 = c1;
+                        p2 = c2;
+                    }
+                    const sx = c0 - minx, sy = c1 - miny, sz = c2 - minz;
+                    oob |= sx | sy | sz | (65535 - sx) | (65535 - sy) | (65535 - sz);
+                    u16Out[lfp] = sx;
+                    u16Out[lfp + natoms] = sy;
+                    u16Out[lfp + natoms2] = sz;
+                    lfp++;
+                }
+            } else {
+                intBytes ??= new Uint8Array(16);
+                for (let k = 0; k < runSteps; k++) {
+                    let rem = smallidx;
+                    let nBytes = 0;
+                    while (rem > 8) {
+                        intBytes[nBytes++] = readWordBits(u32, bitPos, 8);
+                        bitPos += 8;
+                        rem -= 8;
+                    }
+                    if (rem > 0) {
+                        intBytes[nBytes++] = readWordBits(u32, bitPos, rem);
+                        bitPos += rem;
+                    }
+                    let num = 0;
+                    for (let j = nBytes - 1; j >= 0; j--) {
+                        num = num * 256 + intBytes[j];
+                        const t = Math.floor(num / sizeSmall);
+                        intBytes[j] = t;
+                        num -= t * sizeSmall;
+                    }
+                    c2 = num;
+                    num = 0;
+                    for (let j = nBytes - 1; j >= 0; j--) {
+                        num = num * 256 + intBytes[j];
+                        const t = Math.floor(num / sizeSmall);
+                        intBytes[j] = t;
+                        num -= t * sizeSmall;
+                    }
+                    c1 = num;
+                    c0 = (intBytes[0] | (intBytes[1] << 8) | (intBytes[2] << 16) | (intBytes[3] << 24)) >>> 0;
+                    i++;
+                    c0 += p0 - smallnum;
+                    c1 += p1 - smallnum;
+                    c2 += p2 - smallnum;
+                    if (k === 0) {
+                        let tmp = c0; c0 = p0; p0 = tmp;
+                        tmp = c1; c1 = p1; p1 = tmp;
+                        tmp = c2; c2 = p2; p2 = tmp;
+                        const sx = p0 - minx, sy = p1 - miny, sz = p2 - minz;
+                        oob |= sx | sy | sz | (65535 - sx) | (65535 - sy) | (65535 - sz);
+                        u16Out[lfp] = sx;
+                        u16Out[lfp + natoms] = sy;
+                        u16Out[lfp + natoms2] = sz;
+                        lfp++;
+                    } else {
+                        p0 = c0;
+                        p1 = c1;
+                        p2 = c2;
+                    }
+                    const sx = c0 - minx, sy = c1 - miny, sz = c2 - minz;
+                    oob |= sx | sy | sz | (65535 - sx) | (65535 - sy) | (65535 - sz);
+                    u16Out[lfp] = sx;
+                    u16Out[lfp + natoms] = sy;
+                    u16Out[lfp + natoms2] = sz;
+                    lfp++;
+                }
+            }
+        } else {
+            if (lfp >= natoms) {
+                throw new Error('Corrupted XTC atom count.');
+            }
+            const sx = c0 - minx, sy = c1 - miny, sz = c2 - minz;
+            oob |= sx | sy | sz | (65535 - sx) | (65535 - sy) | (65535 - sz);
+            u16Out[lfp] = sx;
+            u16Out[lfp + natoms] = sy;
+            u16Out[lfp + natoms2] = sz;
+            lfp++;
+        }
+
+        if (isSmaller !== 0) {
+            smallidx += isSmaller;
+            if (smallidx < XTC_FIRST_IDX || smallidx >= XTC_MAGIC_INTS.length || !XTC_MAGIC_INTS[smallidx]) {
+                throw new Error('Corrupted XTC compressed block.');
+            }
+            if (isSmaller < 0) {
+                smallnum = smaller;
+                smaller = smallidx > XTC_FIRST_IDX ? (XTC_MAGIC_INTS[smallidx - 1] >>> 1) : 0;
+            } else {
+                smaller = smallnum;
+                smallnum = XTC_MAGIC_INTS[smallidx] >>> 1;
+            }
+            sizeSmall = XTC_MAGIC_INTS[smallidx];
+            invSmall = XTC_INV_UP[smallidx];
+        }
+    }
+
+    if (lfp !== natoms) {
+        throw new Error('Corrupted XTC frame decoded incomplete atom count.');
+    }
+    if (bitPos > totalBits) {
+        throw new Error('Truncated XTC compressed bitstream.');
+    }
+    return oob;
+}
+
+function decodeXtcLoopFloat32Word(
+    u32: Uint32Array,
+    bytecnt: number,
+    natoms: number,
+    minx: number,
+    miny: number,
+    minz: number,
+    sizeY: number,
+    sizeZ: number,
+    bitsize: number,
+    bitsizeX: number,
+    bitsizeY: number,
+    bitsizeZ: number,
+    smallidx: number,
+    scaleAngstrom: number,
+    f32Out: Float32Array,
+): void {
+    const natoms2 = natoms * 2;
+    let bitPos = 0;
+    const totalBits = bytecnt * 8;
+    let tmpIdx = smallidx - 1;
+    if (XTC_FIRST_IDX > tmpIdx) tmpIdx = XTC_FIRST_IDX;
+    let smaller = XTC_MAGIC_INTS[tmpIdx] >>> 1;
+    let smallnum = XTC_MAGIC_INTS[smallidx] >>> 1;
+    let sizeSmall = XTC_MAGIC_INTS[smallidx];
+    let invSmall = XTC_INV_UP[smallidx];
+    const bsLow = bitsize > 32 ? bitsize - 32 : 0;
+    const bsLowShift = 32 - bsLow;
+    let intBytes: Uint8Array | null = null;
+
+    let c0 = 0, c1 = 0, c2 = 0;
+    let p0 = 0, p1 = 0, p2 = 0;
+    let lfp = 0;
+    let runSteps = 0;
+    let i = 0;
+
+    while (i < natoms) {
+        if (bitsize > 32 && bitsize <= 53) {
+            const wi = bitPos >>> 5;
+            const bo = bitPos & 31;
+            const w0 = (bo === 0 ? u32[wi] : ((u32[wi] << bo) | (u32[wi + 1] >>> (32 - bo)))) >>> 0;
+            bitPos += 32;
+            const lo = ((w0 >>> 24) | ((w0 >>> 8) & 0xff00) | ((w0 << 8) & 0xff0000) | (w0 << 24)) >>> 0;
+            const wi2 = bitPos >>> 5;
+            const bo2 = bitPos & 31;
+            const w1 = bo2 === 0 ? u32[wi2] : ((u32[wi2] << bo2) | (u32[wi2 + 1] >>> (32 - bo2)));
+            const hi = rearrangeLe32((w1 >>> bsLowShift) >>> 0, bsLow);
+            bitPos += bsLow;
+            const val = hi * TWO_POW_32 + lo;
+            const q2 = Math.floor(val / sizeZ);
+            c2 = val - q2 * sizeZ;
+            const q1 = Math.floor(q2 / sizeY);
+            c1 = q2 - q1 * sizeY;
+            c0 = q1;
+        } else if (bitsize > 0 && bitsize <= 32) {
+            const wi = bitPos >>> 5;
+            const bo = bitPos & 31;
+            const w = bo === 0 ? u32[wi] : ((u32[wi] << bo) | (u32[wi + 1] >>> (32 - bo)));
+            const val = rearrangeLe32((w >>> (32 - bitsize)) >>> 0, bitsize);
+            bitPos += bitsize;
+            const q2 = (val / sizeZ) >>> 0;
+            c2 = val - q2 * sizeZ;
+            const q1 = (q2 / sizeY) >>> 0;
+            c1 = q2 - q1 * sizeY;
+            c0 = q1;
+        } else if (bitsize === 0) {
+            if (bitPos + bitsizeX + bitsizeY + bitsizeZ > totalBits) {
+                throw new Error('Truncated XTC compressed bitstream.');
+            }
+            c0 = readWordBits(u32, bitPos, bitsizeX);
+            bitPos += bitsizeX;
+            c1 = readWordBits(u32, bitPos, bitsizeY);
+            bitPos += bitsizeY;
+            c2 = readWordBits(u32, bitPos, bitsizeZ);
+            bitPos += bitsizeZ;
+        } else {
+            if (bitPos + bitsize > totalBits) {
+                throw new Error('Truncated XTC compressed bitstream.');
+            }
+            intBytes ??= new Uint8Array(16);
+            let rem = bitsize;
+            let nBytes = 0;
+            while (rem > 8) {
+                intBytes[nBytes++] = readWordBits(u32, bitPos, 8);
+                bitPos += 8;
+                rem -= 8;
+            }
+            if (rem > 0) {
+                intBytes[nBytes++] = readWordBits(u32, bitPos, rem);
+                bitPos += rem;
+            }
+            let num = 0;
+            for (let j = nBytes - 1; j >= 0; j--) {
+                num = num * 256 + intBytes[j];
+                const t = Math.floor(num / sizeZ);
+                intBytes[j] = t;
+                num -= t * sizeZ;
+            }
+            c2 = num;
+            num = 0;
+            for (let j = nBytes - 1; j >= 0; j--) {
+                num = num * 256 + intBytes[j];
+                const t = Math.floor(num / sizeY);
+                intBytes[j] = t;
+                num -= t * sizeY;
+            }
+            c1 = num;
+            c0 = (intBytes[0] | (intBytes[1] << 8) | (intBytes[2] << 16) | (intBytes[3] << 24)) >>> 0;
+        }
+        if (bitPos > totalBits) throw new Error('Truncated XTC compressed bitstream.');
+
+        i++;
+        c0 += minx;
+        c1 += miny;
+        c2 += minz;
+        p0 = c0;
+        p1 = c1;
+        p2 = c2;
+
+        const fwi = bitPos >>> 5;
+        const fbo = bitPos & 31;
+        const fw = fbo === 0 ? u32[fwi] : ((u32[fwi] << fbo) | (u32[fwi + 1] >>> (32 - fbo)));
+        let isSmaller = 0;
+        if ((fw & 0x80000000) !== 0) {
+            bitPos += 6;
+            const bits5 = (fw >>> 26) & 0x1f;
+            runSteps = XTC_RUN_STEPS[bits5];
+            isSmaller = XTC_IS_SMALLER_LUT[bits5];
+        } else {
+            bitPos += 1;
+        }
+        if (bitPos > totalBits) throw new Error('Truncated XTC compressed bitstream.');
+
+        if (runSteps > 0) {
+            if (lfp + 1 + runSteps > natoms) {
+                throw new Error('Corrupted XTC run length exceeds atom count.');
+            }
+            if (bitPos + runSteps * smallidx > totalBits) {
+                throw new Error('Truncated XTC compressed bitstream.');
+            }
+            if (smallidx <= 32) {
+                const shift32 = 32 - smallidx;
+                for (let k = 0; k < runSteps; k++) {
+                    const swi = bitPos >>> 5;
+                    const sbo = bitPos & 31;
+                    const sw = sbo === 0 ? u32[swi] : ((u32[swi] << sbo) | (u32[swi + 1] >>> (32 - sbo)));
+                    const raw = (sw >>> shift32) >>> 0;
+                    bitPos += smallidx;
+                    let val: number;
+                    if (smallidx <= 16) {
+                        if (smallidx <= 8) {
+                            val = raw;
+                        } else {
+                            const r = smallidx - 8;
+                            val = ((raw >>> r) | ((raw & ((1 << r) - 1)) << 8)) >>> 0;
+                        }
+                    } else if (smallidx <= 24) {
+                        const r = smallidx - 16;
+                        val = ((raw >>> (r + 8)) | (((raw >>> r) & 0xff) << 8) | ((raw & ((1 << r) - 1)) << 16)) >>> 0;
+                    } else {
+                        const r = smallidx - 24;
+                        val = (
+                            (raw >>> (r + 16))
+                            | (((raw >>> (r + 8)) & 0xff) << 8)
+                            | (((raw >>> r) & 0xff) << 16)
+                            | ((raw & ((1 << r) - 1)) << 24)
+                        ) >>> 0;
+                    }
+                    const q2 = (val * invSmall) >>> 0;
+                    c2 = val - q2 * sizeSmall;
+                    const q1 = (q2 * invSmall) >>> 0;
+                    c1 = q2 - q1 * sizeSmall;
+                    c0 = q1;
+                    i++;
+                    c0 += p0 - smallnum;
+                    c1 += p1 - smallnum;
+                    c2 += p2 - smallnum;
+                    if (k === 0) {
+                        let tmp = c0; c0 = p0; p0 = tmp;
+                        tmp = c1; c1 = p1; p1 = tmp;
+                        tmp = c2; c2 = p2; p2 = tmp;
+                        f32Out[lfp] = p0 * scaleAngstrom;
+                        f32Out[lfp + natoms] = p1 * scaleAngstrom;
+                        f32Out[lfp + natoms2] = p2 * scaleAngstrom;
+                        lfp++;
+                    } else {
+                        p0 = c0;
+                        p1 = c1;
+                        p2 = c2;
+                    }
+                    f32Out[lfp] = c0 * scaleAngstrom;
+                    f32Out[lfp + natoms] = c1 * scaleAngstrom;
+                    f32Out[lfp + natoms2] = c2 * scaleAngstrom;
+                    lfp++;
+                }
+            } else if (smallidx <= 53) {
+                const rem = smallidx - 32;
+                const remShift = 32 - rem;
+                for (let k = 0; k < runSteps; k++) {
+                    const swi = bitPos >>> 5;
+                    const sbo = bitPos & 31;
+                    const w0 = (sbo === 0 ? u32[swi] : ((u32[swi] << sbo) | (u32[swi + 1] >>> (32 - sbo)))) >>> 0;
+                    bitPos += 32;
+                    const lo = ((w0 >>> 24) | ((w0 >>> 8) & 0xff00) | ((w0 << 8) & 0xff0000) | (w0 << 24)) >>> 0;
+                    const swi2 = bitPos >>> 5;
+                    const sbo2 = bitPos & 31;
+                    const w1 = sbo2 === 0 ? u32[swi2] : ((u32[swi2] << sbo2) | (u32[swi2 + 1] >>> (32 - sbo2)));
+                    const hi = rearrangeLe32((w1 >>> remShift) >>> 0, rem);
+                    bitPos += rem;
+                    const val = hi * TWO_POW_32 + lo;
+                    const q2 = Math.floor(val / sizeSmall);
+                    c2 = val - q2 * sizeSmall;
+                    const q1 = Math.floor(q2 / sizeSmall);
+                    c1 = q2 - q1 * sizeSmall;
+                    c0 = q1;
+                    i++;
+                    c0 += p0 - smallnum;
+                    c1 += p1 - smallnum;
+                    c2 += p2 - smallnum;
+                    if (k === 0) {
+                        let tmp = c0; c0 = p0; p0 = tmp;
+                        tmp = c1; c1 = p1; p1 = tmp;
+                        tmp = c2; c2 = p2; p2 = tmp;
+                        f32Out[lfp] = p0 * scaleAngstrom;
+                        f32Out[lfp + natoms] = p1 * scaleAngstrom;
+                        f32Out[lfp + natoms2] = p2 * scaleAngstrom;
+                        lfp++;
+                    } else {
+                        p0 = c0;
+                        p1 = c1;
+                        p2 = c2;
+                    }
+                    f32Out[lfp] = c0 * scaleAngstrom;
+                    f32Out[lfp + natoms] = c1 * scaleAngstrom;
+                    f32Out[lfp + natoms2] = c2 * scaleAngstrom;
+                    lfp++;
+                }
+            } else {
+                intBytes ??= new Uint8Array(16);
+                for (let k = 0; k < runSteps; k++) {
+                    let rem = smallidx;
+                    let nBytes = 0;
+                    while (rem > 8) {
+                        intBytes[nBytes++] = readWordBits(u32, bitPos, 8);
+                        bitPos += 8;
+                        rem -= 8;
+                    }
+                    if (rem > 0) {
+                        intBytes[nBytes++] = readWordBits(u32, bitPos, rem);
+                        bitPos += rem;
+                    }
+                    let num = 0;
+                    for (let j = nBytes - 1; j >= 0; j--) {
+                        num = num * 256 + intBytes[j];
+                        const t = Math.floor(num / sizeSmall);
+                        intBytes[j] = t;
+                        num -= t * sizeSmall;
+                    }
+                    c2 = num;
+                    num = 0;
+                    for (let j = nBytes - 1; j >= 0; j--) {
+                        num = num * 256 + intBytes[j];
+                        const t = Math.floor(num / sizeSmall);
+                        intBytes[j] = t;
+                        num -= t * sizeSmall;
+                    }
+                    c1 = num;
+                    c0 = (intBytes[0] | (intBytes[1] << 8) | (intBytes[2] << 16) | (intBytes[3] << 24)) >>> 0;
+                    i++;
+                    c0 += p0 - smallnum;
+                    c1 += p1 - smallnum;
+                    c2 += p2 - smallnum;
+                    if (k === 0) {
+                        let tmp = c0; c0 = p0; p0 = tmp;
+                        tmp = c1; c1 = p1; p1 = tmp;
+                        tmp = c2; c2 = p2; p2 = tmp;
+                        f32Out[lfp] = p0 * scaleAngstrom;
+                        f32Out[lfp + natoms] = p1 * scaleAngstrom;
+                        f32Out[lfp + natoms2] = p2 * scaleAngstrom;
+                        lfp++;
+                    } else {
+                        p0 = c0;
+                        p1 = c1;
+                        p2 = c2;
+                    }
+                    f32Out[lfp] = c0 * scaleAngstrom;
+                    f32Out[lfp + natoms] = c1 * scaleAngstrom;
+                    f32Out[lfp + natoms2] = c2 * scaleAngstrom;
+                    lfp++;
+                }
+            }
+        } else {
+            if (lfp >= natoms) {
+                throw new Error('Corrupted XTC atom count.');
+            }
+            f32Out[lfp] = c0 * scaleAngstrom;
+            f32Out[lfp + natoms] = c1 * scaleAngstrom;
+            f32Out[lfp + natoms2] = c2 * scaleAngstrom;
+            lfp++;
+        }
+
+        if (isSmaller !== 0) {
+            smallidx += isSmaller;
+            if (smallidx < XTC_FIRST_IDX || smallidx >= XTC_MAGIC_INTS.length || !XTC_MAGIC_INTS[smallidx]) {
+                throw new Error('Corrupted XTC compressed block.');
+            }
+            if (isSmaller < 0) {
+                smallnum = smaller;
+                smaller = smallidx > XTC_FIRST_IDX ? (XTC_MAGIC_INTS[smallidx - 1] >>> 1) : 0;
+            } else {
+                smaller = smallnum;
+                smallnum = XTC_MAGIC_INTS[smallidx] >>> 1;
+            }
+            sizeSmall = XTC_MAGIC_INTS[smallidx];
+            invSmall = XTC_INV_UP[smallidx];
+        }
+    }
+
+    if (lfp !== natoms) {
+        throw new Error('Corrupted XTC frame decoded incomplete atom count.');
+    }
+    if (bitPos > totalBits) {
+        throw new Error('Truncated XTC compressed bitstream.');
+    }
+}
+
+let xtcWordScratch: Buffer | null = null;
+
 function decodeXtcInternal(
     chunk: Uint8Array,
     allowCompact: boolean,
     outBuf?: Float32Array,
+    inPlace = false,
+    validByteLength = chunk.byteLength,
 ): EncodedFrame {
-    if (chunk.byteLength < 56) {
+    if (validByteLength < 56) {
         throw new Error('Truncated XTC frame header.');
     }
-    const dv = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    const dv = new DataView(chunk.buffer, chunk.byteOffset, validByteLength);
     const magic = dv.getInt32(0, false);
     if (magic !== XTC_MAGIC_1995 && magic !== XTC_MAGIC_2023) {
         throw new Error(`Invalid XTC frame magic: ${magic}.`);
@@ -373,10 +1125,15 @@ function decodeXtcInternal(
     }
 
     if (natoms <= 9) {
-        if (chunk.byteLength < 56 + natoms * 12) {
+        if (validByteLength < 56 + natoms * 12) {
             throw new Error('Truncated XTC uncompressed frame.');
         }
-        const out = outBuf && outBuf.length === natoms * 3 ? outBuf : new Float32Array(natoms * 3);
+        const out = outBuf && outBuf.length === natoms * 3
+            ? outBuf
+            : (() => {
+                const raw = Buffer.allocUnsafeSlow(natoms * 12);
+                return new Float32Array(raw.buffer, raw.byteOffset, natoms * 3);
+            })();
         const xOut = out.subarray(0, natoms);
         const yOut = out.subarray(natoms, natoms * 2);
         const zOut = out.subarray(natoms * 2, natoms * 3);
@@ -391,7 +1148,7 @@ function decodeXtcInternal(
     }
 
     const headerBytes = magic === XTC_MAGIC_2023 ? 96 : 92;
-    if (chunk.byteLength < headerBytes) {
+    if (validByteLength < headerBytes) {
         throw new Error('Truncated XTC compressed frame header.');
     }
     const lsize = dv.getInt32(52, false);
@@ -411,14 +1168,14 @@ function decodeXtcInternal(
     if (maxx < minx || maxy < miny || maxz < minz) {
         throw new Error('Invalid XTC coordinate bounds (max < min).');
     }
-    let smallidx = dv.getInt32(84, false);
+    const smallidx = dv.getInt32(84, false);
     if (smallidx < 0 || smallidx >= XTC_MAGIC_INTS.length || XTC_MAGIC_INTS[smallidx] === 0) {
         throw new Error(`Invalid XTC smallidx: ${smallidx}.`);
     }
     const bytecnt = magic === XTC_MAGIC_2023
         ? Number(dv.getBigUint64(88, false))
         : dv.getUint32(88, false);
-    if (!Number.isSafeInteger(bytecnt) || bytecnt < 0 || headerBytes + bytecnt > chunk.byteLength) {
+    if (!Number.isSafeInteger(bytecnt) || bytecnt < 0 || headerBytes + bytecnt > validByteLength) {
         throw new Error('Truncated XTC compressed bitstream.');
     }
 
@@ -449,333 +1206,69 @@ function decodeXtcInternal(
         bitsize = sizeOfInts(3, [sizeX, sizeY, sizeZ]);
     }
 
-    let tmpIdx = smallidx - 1;
-    if (XTC_FIRST_IDX > tmpIdx) tmpIdx = XTC_FIRST_IDX;
-    let smaller = (XTC_MAGIC_INTS[tmpIdx] / 2) | 0;
-    let smallnum = (XTC_MAGIC_INTS[smallidx] / 2) | 0;
-    let sizeSmall = XTC_MAGIC_INTS[smallidx];
-
-    let byteCursor = headerBytes;
-    const byteEnd = headerBytes + bytecnt;
-    let lastBB0 = 0;
-    let lastBB1 = 0;
-    const intBytes = new Uint8Array(16);
-
-    const nextByte = (): number => {
-        if (byteCursor >= byteEnd) {
-            throw new Error('Truncated XTC compressed bitstream.');
+    const paddedBytes = ((bytecnt + 3) & ~3) + 8;
+    let u32: Uint32Array;
+    if (inPlace && (chunk.byteOffset + headerBytes) % 4 === 0 && headerBytes + paddedBytes <= chunk.byteLength) {
+        chunk.fill(0, headerBytes + bytecnt, headerBytes + paddedBytes);
+        if (HOST_LITTLE_ENDIAN) {
+            Buffer.from(chunk.buffer, chunk.byteOffset + headerBytes, paddedBytes).swap32();
         }
-        return chunk[byteCursor++];
-    };
-
-    const readBits = (nBits: number): number => {
-        let rem = nBits;
-        const mask = rem === 32 ? 0xffffffff : (1 << rem) - 1;
-        let num = 0;
-        while (rem >= 8) {
-            lastBB1 = ((lastBB1 << 8) | nextByte()) >>> 0;
-            num |= (lastBB1 >>> lastBB0) << (rem - 8);
-            rem -= 8;
-        }
-        if (rem > 0) {
-            if (lastBB0 < rem) {
-                lastBB0 += 8;
-                lastBB1 = ((lastBB1 << 8) | nextByte()) >>> 0;
+        u32 = new Uint32Array(chunk.buffer, chunk.byteOffset + headerBytes, paddedBytes >>> 2);
+    } else {
+        let workBuf: Buffer;
+        if (paddedBytes <= MAX_RETAINED_SCRATCH_BYTES) {
+            if (!xtcWordScratch || xtcWordScratch.byteLength < paddedBytes) {
+                xtcWordScratch = Buffer.allocUnsafeSlow(paddedBytes);
             }
-            lastBB0 -= rem;
-            num |= (lastBB1 >>> lastBB0) & ((1 << rem) - 1);
-        }
-        return (num & mask) >>> 0;
-    };
-
-    const u16Out = useCompact ? new Uint16Array(natoms * 3) : null;
-    const f32Out = useCompact
-        ? null
-        : (outBuf && outBuf.length === natoms * 3 ? outBuf : new Float32Array(natoms * 3));
-    const xOut = (u16Out ?? f32Out!).subarray(0, natoms);
-    const yOut = (u16Out ?? f32Out!).subarray(natoms, natoms * 2);
-    const zOut = (u16Out ?? f32Out!).subarray(natoms * 2, natoms * 3);
-
-    let c0 = 0, c1 = 0, c2 = 0;
-    let p0 = 0, p1 = 0, p2 = 0;
-    let lfp = 0;
-    let run = 0;
-    let i = 0;
-    let oob = 0;
-
-    while (i < lsize) {
-        if (bitsize === 0) {
-            c0 = readBits(bitsizeX);
-            c1 = readBits(bitsizeY);
-            c2 = readBits(bitsizeZ);
-        } else if (bitsize <= 32) {
-            let rem = bitsize;
-            let shift = 0;
-            let val = 0;
-            while (rem > 8) {
-                lastBB1 = ((lastBB1 << 8) | nextByte()) >>> 0;
-                val = (val | (((lastBB1 >>> lastBB0) & 0xff) << shift)) >>> 0;
-                shift += 8;
-                rem -= 8;
-            }
-            val = (val | (readBits(rem) << shift)) >>> 0;
-            const q2 = (val / sizeZ) >>> 0;
-            c2 = val - q2 * sizeZ;
-            const q1 = (q2 / sizeY) >>> 0;
-            c1 = q2 - q1 * sizeY;
-            c0 = q1;
-        } else if (bitsize <= 53) {
-            let rem = bitsize;
-            let lo = 0;
-            let nBytes = 0;
-            while (rem > 8 && nBytes < 4) {
-                lastBB1 = ((lastBB1 << 8) | nextByte()) >>> 0;
-                lo = (lo | (((lastBB1 >>> lastBB0) & 0xff) << (nBytes * 8))) >>> 0;
-                nBytes++;
-                rem -= 8;
-            }
-            let hi = 0;
-            let hiShift = 0;
-            while (rem > 8) {
-                lastBB1 = ((lastBB1 << 8) | nextByte()) >>> 0;
-                hi |= ((lastBB1 >>> lastBB0) & 0xff) << hiShift;
-                hiShift += 8;
-                rem -= 8;
-            }
-            const top = readBits(rem);
-            if (nBytes < 4) lo = (lo | (top << (nBytes * 8))) >>> 0;
-            else hi |= top << hiShift;
-            const val = hi * TWO_POW_32 + lo;
-            const q2 = Math.floor(val / sizeZ);
-            c2 = val - q2 * sizeZ;
-            const q1 = Math.floor(q2 / sizeY);
-            c1 = q2 - q1 * sizeY;
-            c0 = q1;
+            workBuf = xtcWordScratch;
         } else {
-            let rem = bitsize;
-            let nBytes = 0;
-            while (rem > 8) {
-                lastBB1 = ((lastBB1 << 8) | nextByte()) >>> 0;
-                intBytes[nBytes++] = (lastBB1 >>> lastBB0) & 0xff;
-                rem -= 8;
-            }
-            if (rem > 0) intBytes[nBytes++] = readBits(rem);
-            let num = 0;
-            for (let j = nBytes - 1; j >= 0; j--) {
-                num = num * 256 + intBytes[j];
-                const t = Math.floor(num / sizeZ);
-                intBytes[j] = t;
-                num -= t * sizeZ;
-            }
-            c2 = num;
-            num = 0;
-            for (let j = nBytes - 1; j >= 0; j--) {
-                num = num * 256 + intBytes[j];
-                const t = Math.floor(num / sizeY);
-                intBytes[j] = t;
-                num -= t * sizeY;
-            }
-            c1 = num;
-            c0 = (intBytes[0] | (intBytes[1] << 8) | (intBytes[2] << 16) | (intBytes[3] << 24)) >>> 0;
+            workBuf = Buffer.allocUnsafeSlow(paddedBytes);
         }
-        i++;
-        c0 += minx;
-        c1 += miny;
-        c2 += minz;
-        p0 = c0;
-        p1 = c1;
-        p2 = c2;
-
-        if (lastBB0 < 1) {
-            lastBB0 += 8;
-            lastBB1 = ((lastBB1 << 8) | nextByte()) >>> 0;
+        workBuf.set(chunk.subarray(headerBytes, headerBytes + bytecnt), 0);
+        workBuf.fill(0, bytecnt, paddedBytes);
+        if (HOST_LITTLE_ENDIAN) {
+            workBuf.subarray(0, paddedBytes).swap32();
         }
-        lastBB0 -= 1;
-        const flag = (lastBB1 >>> lastBB0) & 1;
-
-        let isSmaller = 0;
-        if (flag === 1) {
-            if (lastBB0 < 5) {
-                lastBB0 += 8;
-                lastBB1 = ((lastBB1 << 8) | nextByte()) >>> 0;
-            }
-            lastBB0 -= 5;
-            run = (lastBB1 >>> lastBB0) & 0x1f;
-            isSmaller = run % 3;
-            run -= isSmaller;
-            isSmaller--;
-        }
-
-        if (run > 0) {
-            if (lfp + 1 + run / 3 > natoms) {
-                throw new Error('Corrupted XTC run length exceeds atom count.');
-            }
-            for (let k = 0; k < run; k += 3) {
-                if (smallidx <= 32) {
-                    let rem = smallidx;
-                    let shift = 0;
-                    let val = 0;
-                    while (rem > 8) {
-                        lastBB1 = ((lastBB1 << 8) | nextByte()) >>> 0;
-                        val = (val | (((lastBB1 >>> lastBB0) & 0xff) << shift)) >>> 0;
-                        shift += 8;
-                        rem -= 8;
-                    }
-                    if (lastBB0 < rem) {
-                        lastBB0 += 8;
-                        lastBB1 = ((lastBB1 << 8) | nextByte()) >>> 0;
-                    }
-                    lastBB0 -= rem;
-                    val = (val | (((lastBB1 >>> lastBB0) & ((1 << rem) - 1)) << shift)) >>> 0;
-                    const q2 = (val / sizeSmall) >>> 0;
-                    c2 = val - q2 * sizeSmall;
-                    const q1 = (q2 / sizeSmall) >>> 0;
-                    c1 = q2 - q1 * sizeSmall;
-                    c0 = q1;
-                } else if (smallidx <= 53) {
-                    let rem = smallidx;
-                    let lo = 0;
-                    for (let b = 0; b < 4; b++) {
-                        lastBB1 = ((lastBB1 << 8) | nextByte()) >>> 0;
-                        lo = (lo | (((lastBB1 >>> lastBB0) & 0xff) << (b * 8))) >>> 0;
-                        rem -= 8;
-                    }
-                    let hi = 0;
-                    let hiShift = 0;
-                    while (rem > 8) {
-                        lastBB1 = ((lastBB1 << 8) | nextByte()) >>> 0;
-                        hi |= ((lastBB1 >>> lastBB0) & 0xff) << hiShift;
-                        hiShift += 8;
-                        rem -= 8;
-                    }
-                    hi |= readBits(rem) << hiShift;
-                    const val = hi * TWO_POW_32 + lo;
-                    const q2 = Math.floor(val / sizeSmall);
-                    c2 = val - q2 * sizeSmall;
-                    const q1 = Math.floor(q2 / sizeSmall);
-                    c1 = q2 - q1 * sizeSmall;
-                    c0 = q1;
-                } else {
-                    let rem = smallidx;
-                    let nBytes = 0;
-                    while (rem > 8) {
-                        lastBB1 = ((lastBB1 << 8) | nextByte()) >>> 0;
-                        intBytes[nBytes++] = (lastBB1 >>> lastBB0) & 0xff;
-                        rem -= 8;
-                    }
-                    if (rem > 0) intBytes[nBytes++] = readBits(rem);
-                    let num = 0;
-                    for (let j = nBytes - 1; j >= 0; j--) {
-                        num = num * 256 + intBytes[j];
-                        const t = Math.floor(num / sizeSmall);
-                        intBytes[j] = t;
-                        num -= t * sizeSmall;
-                    }
-                    c2 = num;
-                    num = 0;
-                    for (let j = nBytes - 1; j >= 0; j--) {
-                        num = num * 256 + intBytes[j];
-                        const t = Math.floor(num / sizeSmall);
-                        intBytes[j] = t;
-                        num -= t * sizeSmall;
-                    }
-                    c1 = num;
-                    c0 = (intBytes[0] | (intBytes[1] << 8) | (intBytes[2] << 16) | (intBytes[3] << 24)) >>> 0;
-                }
-                i++;
-                c0 += p0 - smallnum;
-                c1 += p1 - smallnum;
-                c2 += p2 - smallnum;
-                if (k === 0) {
-                    let tmp = c0; c0 = p0; p0 = tmp;
-                    tmp = c1; c1 = p1; p1 = tmp;
-                    tmp = c2; c2 = p2; p2 = tmp;
-                    if (useCompact) {
-                        const sx = p0 - minx, sy = p1 - miny, sz = p2 - minz;
-                        oob |= sx | sy | sz | (65535 - sx) | (65535 - sy) | (65535 - sz);
-                        xOut[lfp] = sx;
-                        yOut[lfp] = sy;
-                        zOut[lfp] = sz;
-                    } else {
-                        xOut[lfp] = p0 * scaleAngstrom;
-                        yOut[lfp] = p1 * scaleAngstrom;
-                        zOut[lfp] = p2 * scaleAngstrom;
-                    }
-                    lfp++;
-                } else {
-                    p0 = c0;
-                    p1 = c1;
-                    p2 = c2;
-                }
-                if (useCompact) {
-                    const sx = c0 - minx, sy = c1 - miny, sz = c2 - minz;
-                    oob |= sx | sy | sz | (65535 - sx) | (65535 - sy) | (65535 - sz);
-                    xOut[lfp] = sx;
-                    yOut[lfp] = sy;
-                    zOut[lfp] = sz;
-                } else {
-                    xOut[lfp] = c0 * scaleAngstrom;
-                    yOut[lfp] = c1 * scaleAngstrom;
-                    zOut[lfp] = c2 * scaleAngstrom;
-                }
-                lfp++;
-            }
-        } else {
-            if (lfp >= natoms) {
-                throw new Error('Corrupted XTC atom count.');
-            }
-            if (useCompact) {
-                const sx = c0 - minx, sy = c1 - miny, sz = c2 - minz;
-                oob |= sx | sy | sz | (65535 - sx) | (65535 - sy) | (65535 - sz);
-                xOut[lfp] = sx;
-                yOut[lfp] = sy;
-                zOut[lfp] = sz;
-            } else {
-                xOut[lfp] = c0 * scaleAngstrom;
-                yOut[lfp] = c1 * scaleAngstrom;
-                zOut[lfp] = c2 * scaleAngstrom;
-            }
-            lfp++;
-        }
-
-        smallidx += isSmaller;
-        if (smallidx < XTC_FIRST_IDX || smallidx >= XTC_MAGIC_INTS.length || !XTC_MAGIC_INTS[smallidx]) {
-            throw new Error('Corrupted XTC compressed block.');
-        }
-        if (isSmaller < 0) {
-            smallnum = smaller;
-            smaller = smallidx > XTC_FIRST_IDX ? (XTC_MAGIC_INTS[smallidx - 1] / 2) | 0 : 0;
-        } else if (isSmaller > 0) {
-            smaller = smallnum;
-            smallnum = (XTC_MAGIC_INTS[smallidx] / 2) | 0;
-        }
-        sizeSmall = XTC_MAGIC_INTS[smallidx];
+        u32 = new Uint32Array(workBuf.buffer, workBuf.byteOffset, paddedBytes >>> 2);
     }
 
-    if (lfp !== natoms) {
-        throw new Error('Corrupted XTC frame decoded incomplete atom count.');
-    }
     if (useCompact) {
-        if (oob < 0) {
-            return decodeXtcInternal(chunk, false, outBuf);
+        const outRaw = Buffer.allocUnsafeSlow(natoms * 6);
+        const u16Out = new Uint16Array(outRaw.buffer, outRaw.byteOffset, natoms * 3);
+        const oob = decodeXtcLoopCompactWord(
+            u32, bytecnt, natoms, minx, miny, minz, sizeY, sizeZ,
+            bitsize, bitsizeX, bitsizeY, bitsizeZ, smallidx, u16Out,
+        );
+        if (oob >= 0) {
+            return {
+                encoding: 'uint16',
+                data: u16Out,
+                byteLength: u16Out.byteLength,
+                origin: [minx, miny, minz],
+                scale: scaleAngstrom,
+            };
         }
-        return {
-            encoding: 'uint16',
-            data: u16Out!,
-            byteLength: u16Out!.byteLength,
-            origin: [minx, miny, minz],
-            scale: scaleAngstrom,
-        };
     }
-    return { encoding: 'float32', data: f32Out!, byteLength: f32Out!.byteLength };
+
+    const f32Out = outBuf && outBuf.length === natoms * 3
+        ? outBuf
+        : (() => {
+            const outRaw = Buffer.allocUnsafeSlow(natoms * 12);
+            return new Float32Array(outRaw.buffer, outRaw.byteOffset, natoms * 3);
+        })();
+    decodeXtcLoopFloat32Word(
+        u32, bytecnt, natoms, minx, miny, minz, sizeY, sizeZ,
+        bitsize, bitsizeX, bitsizeY, bitsizeZ, smallidx, scaleAngstrom, f32Out,
+    );
+    return { encoding: 'float32', data: f32Out, byteLength: f32Out.byteLength };
 }
 
 export function decodeXtcFrame(chunk: Uint8Array, outBuf?: Float32Array): Float32Array {
-    return (decodeXtcInternal(chunk, false, outBuf) as { data: Float32Array }).data;
+    return (decodeXtcInternal(chunk, false, outBuf, false) as { data: Float32Array }).data;
 }
 
 export function decodeXtcFrameCompact(chunk: Uint8Array): EncodedFrame {
-    return decodeXtcInternal(chunk, true);
+    return decodeXtcInternal(chunk, true, undefined, false);
 }
 
 export async function openXtcStreamer(
@@ -792,15 +1285,17 @@ export async function openXtcStreamer(
         const cached = getCachedIndex(filePath, 'xtc', fileSize, mtimeMs);
         if (cached) {
             let closed = false;
-            const readRawChunk = async (frameIndex: number) => {
+            const readRawChunk = async (frameIndex: number, signal?: AbortSignal) => {
+                if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
                 if (closed) throw new Error('Trajectory stream is closed.');
                 assertValidFrameIndex('XTC', frameIndex, cached.offsets.length);
                 const len = cached.byteLengths[frameIndex];
-                const slot = scratch.acquire(len);
+                const slot = scratch.acquire(len + 8);
                 try {
                     const got = await readExact(handle, slot.buf, cached.offsets[frameIndex], len);
                     if (got < len) throw new Error(`Unexpected EOF reading XTC frame ${frameIndex}.`);
-                    return slot;
+                    if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
+                    return { slot, len };
                 } catch (err) {
                     slot.release();
                     throw err;
@@ -811,17 +1306,17 @@ export async function openXtcStreamer(
                 frameCount: cached.offsets.length,
                 indexingDone: Promise.resolve(cached.offsets.length),
                 async readFrame(frameIndex: number): Promise<Float32Array> {
-                    const slot = await readRawChunk(frameIndex);
+                    const { slot, len } = await readRawChunk(frameIndex);
                     try {
-                        return decodeXtcFrame(slot.buf);
+                        return (decodeXtcInternal(slot.buf, false, undefined, true, len) as { data: Float32Array }).data;
                     } finally {
                         slot.release();
                     }
                 },
-                async readCompactFrame(frameIndex: number): Promise<EncodedFrame> {
-                    const slot = await readRawChunk(frameIndex);
+                async readCompactFrame(frameIndex: number, signal?: AbortSignal): Promise<EncodedFrame> {
+                    const { slot, len } = await readRawChunk(frameIndex, signal);
                     try {
-                        return decodeXtcFrameCompact(slot.buf);
+                        return decodeXtcInternal(slot.buf, true, undefined, true, len);
                     } finally {
                         slot.release();
                     }
@@ -834,10 +1329,13 @@ export async function openXtcStreamer(
             };
         }
 
-        const windowBuf = new Uint8Array(Math.min(HEADER_SCAN_WINDOW_BYTES, Math.max(96, fileSize)));
-        const windowDv = new DataView(windowBuf.buffer);
+        const hdrBuf = new Uint8Array(96);
+        const hdrDv = new DataView(hdrBuf.buffer);
+        let windowBuf: Uint8Array | null = null;
+        let windowDv: DataView | null = null;
         let winStart = -1;
         let winLen = 0;
+        let useWindow: boolean | null = null;
         const offsets = new GrowableFloat64();
         const byteLengths = new GrowableFloat64();
         let atomCount = 0;
@@ -864,20 +1362,30 @@ export async function openXtcStreamer(
             step: async () => {
                 if (offset + 56 > fileSize) return false;
                 const needBytes = Math.min(96, fileSize - offset);
-                if (winStart < 0 || offset < winStart || offset + needBytes > winStart + winLen) {
-                    const toRead = Math.min(windowBuf.byteLength, fileSize - offset);
-                    winLen = await readExact(handle, windowBuf, offset, toRead);
-                    winStart = offset;
+                let activeDv: DataView;
+                let rel: number;
+                let avail: number;
+                if (useWindow) {
+                    if (winStart < 0 || offset < winStart || offset + needBytes > winStart + winLen) {
+                        const toRead = Math.min(windowBuf!.byteLength, fileSize - offset);
+                        winLen = await readExact(handle, windowBuf!, offset, toRead);
+                        winStart = offset;
+                    }
+                    rel = offset - winStart;
+                    avail = winLen - rel;
+                    activeDv = windowDv!;
+                } else {
+                    avail = await readExact(handle, hdrBuf, offset, needBytes);
+                    rel = 0;
+                    activeDv = hdrDv;
                 }
-                const rel = offset - winStart;
-                const avail = winLen - rel;
                 if (avail < 56) return false;
-                const magic = windowDv.getInt32(rel, false);
+                const magic = activeDv.getInt32(rel, false);
                 if (magic !== XTC_MAGIC_1995 && magic !== XTC_MAGIC_2023) {
                     if (offsets.length === 0) throw new Error(`Not a valid GROMACS XTC file (magic ${magic}).`);
                     return false;
                 }
-                const natoms = windowDv.getInt32(rel + 4, false);
+                const natoms = activeDv.getInt32(rel + 4, false);
                 if (natoms <= 0 || natoms > MAX_TRAJECTORY_ATOMS) {
                     if (offsets.length === 0) throw new Error('XTC file contains zero or invalid atom count.');
                     return false;
@@ -893,8 +1401,8 @@ export async function openXtcStreamer(
                     const headerBytes = magic === XTC_MAGIC_2023 ? 96 : 92;
                     if (avail < headerBytes) return false;
                     const bytecnt = magic === XTC_MAGIC_2023
-                        ? Number(windowDv.getBigUint64(rel + 88, false))
-                        : windowDv.getUint32(rel + 88, false);
+                        ? Number(activeDv.getBigUint64(rel + 88, false))
+                        : activeDv.getUint32(rel + 88, false);
                     if (!Number.isSafeInteger(bytecnt) || bytecnt < 0) return false;
                     frameBytes = headerBytes + Math.ceil(bytecnt / 4) * 4;
                 }
@@ -902,19 +1410,29 @@ export async function openXtcStreamer(
                 offsets.push(offset);
                 byteLengths.push(frameBytes);
                 offset += frameBytes;
+                if (useWindow === null) {
+                    if (frameBytes <= 32768 && offset + 56 <= fileSize) {
+                        useWindow = true;
+                        windowBuf = Buffer.allocUnsafeSlow(Math.min(HEADER_SCAN_WINDOW_BYTES, fileSize));
+                        windowDv = new DataView(windowBuf.buffer, windowBuf.byteOffset, windowBuf.byteLength);
+                    } else {
+                        useWindow = false;
+                    }
+                }
                 return true;
             },
         });
 
         const indexingDone = scan.startBackground();
-        const readRawChunk = async (frameIndex: number) => {
-            await scan.ensureFrame(frameIndex);
+        const readRawChunk = async (frameIndex: number, signal?: AbortSignal) => {
+            await scan.ensureFrame(frameIndex, signal);
             const len = byteLengths.at(frameIndex);
-            const slot = scratch.acquire(len);
+            const slot = scratch.acquire(len + 8);
             try {
                 const got = await readExact(handle, slot.buf, offsets.at(frameIndex), len);
                 if (got < len) throw new Error(`Unexpected EOF reading XTC frame ${frameIndex}.`);
-                return slot;
+                if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
+                return { slot, len };
             } catch (err) {
                 slot.release();
                 throw err;
@@ -928,17 +1446,17 @@ export async function openXtcStreamer(
             },
             indexingDone,
             async readFrame(frameIndex: number): Promise<Float32Array> {
-                const slot = await readRawChunk(frameIndex);
+                const { slot, len } = await readRawChunk(frameIndex);
                 try {
-                    return decodeXtcFrame(slot.buf);
+                    return (decodeXtcInternal(slot.buf, false, undefined, true, len) as { data: Float32Array }).data;
                 } finally {
                     slot.release();
                 }
             },
-            async readCompactFrame(frameIndex: number): Promise<EncodedFrame> {
-                const slot = await readRawChunk(frameIndex);
+            async readCompactFrame(frameIndex: number, signal?: AbortSignal): Promise<EncodedFrame> {
+                const { slot, len } = await readRawChunk(frameIndex, signal);
                 try {
-                    return decodeXtcFrameCompact(slot.buf);
+                    return decodeXtcInternal(slot.buf, true, undefined, true, len);
                 } finally {
                     slot.release();
                 }
@@ -1035,7 +1553,8 @@ function decodeBigEndianPlanar(
     doublePrecision: boolean,
     scale: number,
 ): Float32Array {
-    const out = new Float32Array(atomCount * 3);
+    const outBytes = Buffer.allocUnsafeSlow(atomCount * 12);
+    const out = new Float32Array(outBytes.buffer, outBytes.byteOffset, atomCount * 3);
     const xOut = out.subarray(0, atomCount);
     const yOut = out.subarray(atomCount, atomCount * 2);
     const zOut = out.subarray(atomCount * 2, atomCount * 3);
@@ -1045,22 +1564,34 @@ function decodeBigEndianPlanar(
         if (doublePrecision) {
             nodeBuf.swap64();
             const f64 = new Float64Array(raw.buffer, raw.byteOffset, atomCount * 3);
-            let p = 0;
-            for (let i = 0; i < atomCount; i++) {
-                xOut[i] = f64[p] * scale;
-                yOut[i] = f64[p + 1] * scale;
-                zOut[i] = f64[p + 2] * scale;
-                p += 3;
+            if (scale === 1) {
+                for (let i = 0, p = 0; i < atomCount; i++, p += 3) {
+                    xOut[i] = f64[p];
+                    yOut[i] = f64[p + 1];
+                    zOut[i] = f64[p + 2];
+                }
+            } else {
+                for (let i = 0, p = 0; i < atomCount; i++, p += 3) {
+                    xOut[i] = f64[p] * scale;
+                    yOut[i] = f64[p + 1] * scale;
+                    zOut[i] = f64[p + 2] * scale;
+                }
             }
         } else {
             nodeBuf.swap32();
             const f32 = new Float32Array(raw.buffer, raw.byteOffset, atomCount * 3);
-            let p = 0;
-            for (let i = 0; i < atomCount; i++) {
-                xOut[i] = f32[p] * scale;
-                yOut[i] = f32[p + 1] * scale;
-                zOut[i] = f32[p + 2] * scale;
-                p += 3;
+            if (scale === 1) {
+                for (let i = 0, p = 0; i < atomCount; i++, p += 3) {
+                    xOut[i] = f32[p];
+                    yOut[i] = f32[p + 1];
+                    zOut[i] = f32[p + 2];
+                }
+            } else {
+                for (let i = 0, p = 0; i < atomCount; i++, p += 3) {
+                    xOut[i] = f32[p] * scale;
+                    yOut[i] = f32[p + 1] * scale;
+                    zOut[i] = f32[p + 2] * scale;
+                }
             }
         }
         return out;
@@ -1068,20 +1599,32 @@ function decodeBigEndianPlanar(
 
     const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
     if (doublePrecision) {
-        let p = 0;
-        for (let i = 0; i < atomCount; i++) {
-            xOut[i] = dv.getFloat64(p, false) * scale;
-            yOut[i] = dv.getFloat64(p + 8, false) * scale;
-            zOut[i] = dv.getFloat64(p + 16, false) * scale;
-            p += 24;
+        if (scale === 1) {
+            for (let i = 0, p = 0; i < atomCount; i++, p += 24) {
+                xOut[i] = dv.getFloat64(p, false);
+                yOut[i] = dv.getFloat64(p + 8, false);
+                zOut[i] = dv.getFloat64(p + 16, false);
+            }
+        } else {
+            for (let i = 0, p = 0; i < atomCount; i++, p += 24) {
+                xOut[i] = dv.getFloat64(p, false) * scale;
+                yOut[i] = dv.getFloat64(p + 8, false) * scale;
+                zOut[i] = dv.getFloat64(p + 16, false) * scale;
+            }
         }
     } else {
-        let p = 0;
-        for (let i = 0; i < atomCount; i++) {
-            xOut[i] = dv.getFloat32(p, false) * scale;
-            yOut[i] = dv.getFloat32(p + 4, false) * scale;
-            zOut[i] = dv.getFloat32(p + 8, false) * scale;
-            p += 12;
+        if (scale === 1) {
+            for (let i = 0, p = 0; i < atomCount; i++, p += 12) {
+                xOut[i] = dv.getFloat32(p, false);
+                yOut[i] = dv.getFloat32(p + 4, false);
+                zOut[i] = dv.getFloat32(p + 8, false);
+            }
+        } else {
+            for (let i = 0, p = 0; i < atomCount; i++, p += 12) {
+                xOut[i] = dv.getFloat32(p, false) * scale;
+                yOut[i] = dv.getFloat32(p + 4, false) * scale;
+                zOut[i] = dv.getFloat32(p + 8, false) * scale;
+            }
         }
     }
     return out;
@@ -1111,12 +1654,25 @@ export async function openTrrStreamer(
             const totalFrames = fileSize / firstHdr.frameStride;
             let uniform = true;
             if (totalFrames >= 2) {
-                const checkOffsets = totalFrames === 2
-                    ? [firstHdr.frameStride]
-                    : [firstHdr.frameStride, (totalFrames - 1) * firstHdr.frameStride];
+                const checkOffsets: number[] = [];
+                if (totalFrames <= 64) {
+                    for (let f = 1; f < totalFrames; f++) checkOffsets.push(f * firstHdr.frameStride);
+                } else {
+                    checkOffsets.push(
+                        firstHdr.frameStride,
+                        2 * firstHdr.frameStride,
+                        Math.floor(totalFrames / 2) * firstHdr.frameStride,
+                        (totalFrames - 1) * firstHdr.frameStride,
+                    );
+                }
                 for (const checkPos of checkOffsets) {
                     const got = await readExact(handle, probe, checkPos, Math.min(256, fileSize - checkPos));
-                    const hdr = parseTrrHeaderAt(probeDv, 0, got);
+                    let hdr: ParsedTrrHeader | null = null;
+                    try {
+                        hdr = parseTrrHeaderAt(probeDv, 0, got);
+                    } catch {
+                        hdr = null;
+                    }
                     if (
                         !hdr
                         || hdr.natoms !== firstHdr.natoms
@@ -1133,28 +1689,185 @@ export async function openTrrStreamer(
             if (uniform) {
                 let closed = false;
                 const { natoms: atomCount, frameStride, coordOffsetInFrame, coordBytes, doublePrecision } = firstHdr;
-                const readFrame = async (frameIndex: number): Promise<Float32Array> => {
+                const alignPad = doublePrecision ? ((8 - (coordOffsetInFrame & 7)) & 7) : 0;
+                const readSpan = coordOffsetInFrame + coordBytes;
+                type TrrIndexed = {
+                    readonly coordOffsets: Float64Array;
+                    readonly coordBytes: Uint32Array;
+                    readonly doubleMask: Uint8Array;
+                };
+                let fallbackIndex: TrrIndexed | null = null;
+                let fallbackScanPromise: Promise<TrrIndexed> | null = null;
+
+                const ensureFallbackScan = (): Promise<TrrIndexed> => {
+                    if (fallbackIndex) return Promise.resolve(fallbackIndex);
+                    if (fallbackScanPromise) return fallbackScanPromise;
+                    fallbackScanPromise = (async () => {
+                        const existing = getCachedIndex(filePath, 'trr', fileSize, mtimeMs);
+                        if (existing) {
+                            fallbackIndex = {
+                                coordOffsets: existing.coordOffsets,
+                                coordBytes: existing.coordBytes,
+                                doubleMask: existing.doubleMask,
+                            };
+                            return fallbackIndex;
+                        }
+                        const scanProbe = new Uint8Array(256);
+                        const scanDv = new DataView(scanProbe.buffer);
+                        const cOffsets = new GrowableFloat64();
+                        const cBytes = new GrowableUint32();
+                        const dFlags: number[] = [];
+                        let scanAtomCount = 0;
+                        let scanOffset = 0;
+                        while (scanOffset + 64 <= fileSize) {
+                            if (closed) throw new Error('Trajectory stream is closed.');
+                            const got = await readExact(handle, scanProbe, scanOffset, Math.min(256, fileSize - scanOffset));
+                            if (got < 64) break;
+                            const magic = scanDv.getInt32(0, false);
+                            if (magic !== TRR_MAGIC) {
+                                if (cOffsets.length === 0) throw new Error(`Not a valid GROMACS TRR file (magic ${magic}).`);
+                                break;
+                            }
+                            const hdr = parseTrrHeaderAt(scanDv, 0, got);
+                            if (!hdr) break;
+                            const nextOffset = scanOffset + hdr.frameStride;
+                            if (nextOffset > fileSize) break;
+                            if (hdr.coordBytes > 0) {
+                                if (scanAtomCount === 0) scanAtomCount = hdr.natoms;
+                                else if (hdr.natoms !== scanAtomCount) {
+                                    throw new Error(`Inconsistent atom count across TRR frames (${scanAtomCount} vs ${hdr.natoms}).`);
+                                }
+                                cOffsets.push(scanOffset + hdr.coordOffsetInFrame);
+                                cBytes.push(hdr.coordBytes);
+                                dFlags.push(hdr.doublePrecision ? 1 : 0);
+                            }
+                            scanOffset = nextOffset;
+                        }
+                        if (cOffsets.length === 0) throw new Error('TRR trajectory contains no coordinate frames.');
+                        const sealed: TrrIndexed = {
+                            coordOffsets: cOffsets.seal(),
+                            coordBytes: cBytes.seal(),
+                            doubleMask: Uint8Array.from(dFlags),
+                        };
+                        setCachedIndex(filePath, {
+                            kind: 'trr',
+                            size: fileSize,
+                            mtimeMs,
+                            atomCount: scanAtomCount,
+                            ...sealed,
+                        });
+                        fallbackIndex = sealed;
+                        options.onFrameCount?.(sealed.coordOffsets.length, true);
+                        return sealed;
+                    })().catch(err => {
+                        fallbackScanPromise = null;
+                        throw err;
+                    });
+                    return fallbackScanPromise;
+                };
+
+                const waitForFallback = (signal?: AbortSignal): Promise<TrrIndexed> => {
+                    const p = ensureFallbackScan();
+                    if (!signal) return p;
+                    if (signal.aborted) return Promise.reject(new Error('Trajectory frame read aborted.'));
+                    return new Promise<TrrIndexed>((resolvePromise, rejectPromise) => {
+                        const onAbort = () => rejectPromise(new Error('Trajectory frame read aborted.'));
+                        signal.addEventListener('abort', onAbort, { once: true });
+                        p.then(
+                            val => {
+                                signal.removeEventListener('abort', onAbort);
+                                resolvePromise(val);
+                            },
+                            err => {
+                                signal.removeEventListener('abort', onAbort);
+                                rejectPromise(err);
+                            },
+                        );
+                    });
+                };
+
+                const readIndexedFrame = async (
+                    idx: TrrIndexed,
+                    frameIndex: number,
+                    signal?: AbortSignal,
+                ): Promise<Float32Array> => {
+                    if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
                     if (closed) throw new Error('Trajectory stream is closed.');
-                    assertValidFrameIndex('TRR', frameIndex, totalFrames);
-                    const slot = scratch.acquire(coordBytes);
+                    assertValidFrameIndex('TRR', frameIndex, idx.coordOffsets.length);
+                    const bytes = idx.coordBytes[frameIndex];
+                    const slot = scratch.acquire(bytes);
                     try {
-                        const pos = frameIndex * frameStride + coordOffsetInFrame;
-                        const got = await readExact(handle, slot.buf, pos, coordBytes);
-                        if (got < coordBytes) throw new Error(`Unexpected EOF reading TRR frame ${frameIndex}.`);
-                        return decodeBigEndianPlanar(slot.buf, atomCount, doublePrecision, 10);
+                        const got = await readExact(handle, slot.buf, idx.coordOffsets[frameIndex], bytes);
+                        if (got < bytes) throw new Error(`Unexpected EOF reading TRR frame ${frameIndex}.`);
+                        if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
+                        return decodeBigEndianPlanar(slot.buf, atomCount, idx.doubleMask[frameIndex] === 1, 10);
                     } finally {
                         slot.release();
                     }
                 };
+
+                const readFrame = async (frameIndex: number, signal?: AbortSignal): Promise<Float32Array> => {
+                    if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
+                    if (closed) throw new Error('Trajectory stream is closed.');
+                    if (fallbackIndex) {
+                        return readIndexedFrame(fallbackIndex, frameIndex, signal);
+                    }
+                    if (fallbackScanPromise) {
+                        const idx = await waitForFallback(signal);
+                        return readIndexedFrame(idx, frameIndex, signal);
+                    }
+                    assertValidFrameIndex('TRR', frameIndex, totalFrames);
+                    const slot = scratch.acquire(alignPad + readSpan);
+                    let headerValid = false;
+                    let decoded: Float32Array | null = null;
+                    try {
+                        const pos = frameIndex * frameStride;
+                        const slice = alignPad > 0 ? slot.buf.subarray(alignPad, alignPad + readSpan) : slot.buf;
+                        const got = await readExact(handle, slice, pos, readSpan);
+                        if (got < readSpan) throw new Error(`Unexpected EOF reading TRR frame ${frameIndex}.`);
+                        if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
+                        const hdrDv = new DataView(slice.buffer, slice.byteOffset, coordOffsetInFrame);
+                        let hdr: ParsedTrrHeader | null = null;
+                        try {
+                            hdr = parseTrrHeaderAt(hdrDv, 0, coordOffsetInFrame);
+                        } catch {
+                            hdr = null;
+                        }
+                        if (
+                            hdr
+                            && hdr.natoms === atomCount
+                            && hdr.coordBytes === coordBytes
+                            && hdr.coordOffsetInFrame === coordOffsetInFrame
+                            && hdr.frameStride === frameStride
+                            && hdr.doublePrecision === doublePrecision
+                        ) {
+                            headerValid = true;
+                            decoded = decodeBigEndianPlanar(
+                                slice.subarray(coordOffsetInFrame, coordOffsetInFrame + coordBytes),
+                                atomCount,
+                                doublePrecision,
+                                10,
+                            );
+                        }
+                    } finally {
+                        slot.release();
+                    }
+                    if (headerValid) return decoded!;
+                    const idx = await waitForFallback(signal);
+                    return readIndexedFrame(idx, frameIndex, signal);
+                };
                 return {
                     atomCount,
-                    frameCount: totalFrames,
+                    get frameCount() {
+                        return fallbackIndex ? fallbackIndex.coordOffsets.length : totalFrames;
+                    },
                     indexingDone: Promise.resolve(totalFrames),
                     readFrame,
                     readCompactFrame: asFloat32Encoded(readFrame),
                     async close(): Promise<void> {
                         if (closed) return;
                         closed = true;
+                        await fallbackScanPromise?.catch(() => {});
                         await handle.close();
                     },
                 };
@@ -1164,7 +1877,8 @@ export async function openTrrStreamer(
         const cached = getCachedIndex(filePath, 'trr', fileSize, mtimeMs);
         if (cached) {
             let closed = false;
-            const readFrame = async (frameIndex: number): Promise<Float32Array> => {
+            const readFrame = async (frameIndex: number, signal?: AbortSignal): Promise<Float32Array> => {
+                if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
                 if (closed) throw new Error('Trajectory stream is closed.');
                 assertValidFrameIndex('TRR', frameIndex, cached.coordOffsets.length);
                 const bytes = cached.coordBytes[frameIndex];
@@ -1172,6 +1886,7 @@ export async function openTrrStreamer(
                 try {
                     const got = await readExact(handle, slot.buf, cached.coordOffsets[frameIndex], bytes);
                     if (got < bytes) throw new Error(`Unexpected EOF reading TRR frame ${frameIndex}.`);
+                    if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
                     return decodeBigEndianPlanar(slot.buf, cached.atomCount, cached.doubleMask[frameIndex] === 1, 10);
                 } finally {
                     slot.release();
@@ -1244,13 +1959,14 @@ export async function openTrrStreamer(
         });
 
         const indexingDone = scan.startBackground();
-        const readFrame = async (frameIndex: number): Promise<Float32Array> => {
-            await scan.ensureFrame(frameIndex);
+        const readFrame = async (frameIndex: number, signal?: AbortSignal): Promise<Float32Array> => {
+            await scan.ensureFrame(frameIndex, signal);
             const bytes = coordBytesArr.at(frameIndex);
             const slot = scratch.acquire(bytes);
             try {
                 const got = await readExact(handle, slot.buf, coordOffsets.at(frameIndex), bytes);
                 if (got < bytes) throw new Error(`Unexpected EOF reading TRR frame ${frameIndex}.`);
+                if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
                 return decodeBigEndianPlanar(slot.buf, atomCount, doubleFlags[frameIndex] === 1, 10);
             } finally {
                 slot.release();
@@ -1281,7 +1997,6 @@ export async function openDcdStreamer(filePath: string): Promise<TrajectoryStrea
     const handle = await open(filePath, 'r');
     try {
         const { size: fileSize } = await handle.stat();
-        const scratch = createScratchPool();
         const headProbe = new Uint8Array(Math.min(4096, fileSize));
         const read = await readExact(handle, headProbe, 0, headProbe.byteLength);
         if (read < 104) throw new Error('DCD file is truncated.');
@@ -1350,7 +2065,8 @@ export async function openDcdStreamer(filePath: string): Promise<TrajectoryStrea
             extraBytes = 4 + extraLen + 4;
         }
 
-        const axisBlockBytes = 4 + atomCount * 4 + 4;
+        const axisDataBytes = atomCount * 4;
+        const axisBlockBytes = 4 + axisDataBytes + 4;
         const coordSlabBytes = axisBlockBytes * 3;
         let fourDimBytes = 0;
         if (fourDims) {
@@ -1371,46 +2087,72 @@ export async function openDcdStreamer(filePath: string): Promise<TrajectoryStrea
         if (frameCount <= 0) throw new Error('DCD trajectory contains no complete frames.');
 
         let closed = false;
-        const readFrame = async (frameIndex: number): Promise<Float32Array> => {
+        const readFrame = async (frameIndex: number, signal?: AbortSignal): Promise<Float32Array> => {
+            if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
             if (closed) throw new Error('Trajectory stream is closed.');
             assertValidFrameIndex('DCD', frameIndex, frameCount);
             const slabOffset = firstFrameOffset + frameIndex * frameStride + extraBytes;
-            const slot = scratch.acquire(coordSlabBytes);
-            try {
-                const raw = slot.buf;
-                const got = await readExact(handle, raw, slabOffset, coordSlabBytes);
-                if (got < coordSlabBytes) throw new Error(`Unexpected EOF reading DCD frame ${frameIndex}.`);
+            const outBuf = Buffer.allocUnsafeSlow(atomCount * 12);
+            const out = new Float32Array(outBuf.buffer, outBuf.byteOffset, atomCount * 3);
+            const markers = new Uint8Array(24);
+            const iov: Uint8Array[] = [
+                markers.subarray(0, 4),
+                new Uint8Array(outBuf.buffer, outBuf.byteOffset, axisDataBytes),
+                markers.subarray(4, 12),
+                new Uint8Array(outBuf.buffer, outBuf.byteOffset + axisDataBytes, axisDataBytes),
+                markers.subarray(12, 20),
+                new Uint8Array(outBuf.buffer, outBuf.byteOffset + axisDataBytes * 2, axisDataBytes),
+                markers.subarray(20, 24),
+            ];
 
-                const slabDv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-                const expectedMarker = atomCount * 4;
-                const out = new Float32Array(atomCount * 3);
-                for (let axis = 0; axis < 3; axis++) {
-                    const blockStart = axis * axisBlockBytes;
-                    if (
-                        slabDv.getInt32(blockStart, littleEndian) !== expectedMarker
-                        || slabDv.getInt32(blockStart + 4 + expectedMarker, littleEndian) !== expectedMarker
-                    ) {
-                        throw new Error(`Corrupted DCD coordinate block at frame ${frameIndex}.`);
-                    }
-                    const dataStart = blockStart + 4;
-                    if (littleEndian === HOST_LITTLE_ENDIAN) {
-                        if ((raw.byteOffset + dataStart) % 4 === 0) {
-                            const view = new Float32Array(raw.buffer, raw.byteOffset + dataStart, atomCount);
-                            out.set(view, axis * atomCount);
-                        } else {
-                            const dstBytes = new Uint8Array(out.buffer, axis * atomCount * 4, atomCount * 4);
-                            dstBytes.set(raw.subarray(dataStart, dataStart + atomCount * 4));
-                        }
+            let total = 0;
+            let idx = 0;
+            while (total < coordSlabBytes) {
+                let batchBytes = 0;
+                const batch: Uint8Array[] = [];
+                for (let j = idx; j < iov.length && batchBytes < MAX_IO_CHUNK; j++) {
+                    const view = iov[j];
+                    const remCap = MAX_IO_CHUNK - batchBytes;
+                    if (view.byteLength <= remCap) {
+                        batch.push(view);
+                        batchBytes += view.byteLength;
                     } else {
-                        const dstBytes = new Uint8Array(out.buffer, axis * atomCount * 4, atomCount * 4);
-                        dstBytes.set(raw.subarray(dataStart, dataStart + atomCount * 4));
-                        Buffer.from(dstBytes.buffer, dstBytes.byteOffset, dstBytes.byteLength).swap32();
+                        batch.push(view.subarray(0, remCap));
+                        batchBytes += remCap;
+                        break;
                     }
                 }
-                return out;
-            } finally {
-                slot.release();
+                const { bytesRead } = await handle.readv(batch, slabOffset + total);
+                if (bytesRead === 0) throw new Error(`Unexpected EOF reading DCD frame ${frameIndex}.`);
+                total += bytesRead;
+                if (total < coordSlabBytes) {
+                    let rem = bytesRead;
+                    while (idx < iov.length && rem >= iov[idx].byteLength) {
+                        rem -= iov[idx].byteLength;
+                        idx++;
+                    }
+                    if (idx < iov.length && rem > 0) {
+                        iov[idx] = iov[idx].subarray(rem);
+                    }
+                }
             }
+            if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
+
+            const mdv = new DataView(markers.buffer, markers.byteOffset, markers.byteLength);
+            if (
+                mdv.getInt32(0, littleEndian) !== axisDataBytes
+                || mdv.getInt32(4, littleEndian) !== axisDataBytes
+                || mdv.getInt32(8, littleEndian) !== axisDataBytes
+                || mdv.getInt32(12, littleEndian) !== axisDataBytes
+                || mdv.getInt32(16, littleEndian) !== axisDataBytes
+                || mdv.getInt32(20, littleEndian) !== axisDataBytes
+            ) {
+                throw new Error(`Corrupted DCD coordinate block at frame ${frameIndex}.`);
+            }
+            if (littleEndian !== HOST_LITTLE_ENDIAN) {
+                outBuf.swap32();
+            }
+            return out;
         };
 
         return {
@@ -1623,7 +2365,8 @@ export async function openNctrajStreamer(filePath: string): Promise<TrajectorySt
         if (frameCount <= 0) throw new Error('NetCDF trajectory contains no complete frames.');
 
         let closed = false;
-        const readFrame = async (frameIndex: number): Promise<Float32Array> => {
+        const readFrame = async (frameIndex: number, signal?: AbortSignal): Promise<Float32Array> => {
+            if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
             if (closed) throw new Error('Trajectory stream is closed.');
             assertValidFrameIndex('NetCDF', frameIndex, frameCount);
             const frameOffset = coordOffset + frameIndex * stride;
@@ -1631,6 +2374,7 @@ export async function openNctrajStreamer(filePath: string): Promise<TrajectorySt
             try {
                 const got = await readExact(handle, slot.buf, frameOffset, coordBytes);
                 if (got < coordBytes) throw new Error(`Unexpected EOF reading NetCDF frame ${frameIndex}.`);
+                if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
                 return decodeBigEndianPlanar(slot.buf, atomCount, elemBytes === 8, 1);
             } finally {
                 slot.release();
@@ -1660,22 +2404,28 @@ export async function openNctrajStreamer(filePath: string): Promise<TrajectorySt
 // ---------------------------------------------------------------------------
 
 const TIMESTEP_NEEDLE = Buffer.from('ITEM: TIMESTEP');
+const POW10_EXACT = new Float64Array(23);
+for (let i = 0; i <= 22; i++) POW10_EXACT[i] = 10 ** i;
+
+let lammpsSlowEnd = 0;
+
+function parseLammpsNumberSlow(buf: Uint8Array, start: number, len: number): number {
+    let p = start;
+    while (p < len && buf[p] > 32) p++;
+    lammpsSlowEnd = p;
+    return Number(Buffer.from(buf.buffer, buf.byteOffset + start, p - start).toString('latin1'));
+}
 
 export function decodeLammpstrjFrame(chunk: Uint8Array, expectedAtoms?: number): { atomCount: number; coords: Float32Array } {
-    const text = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString('latin1');
-    const len = text.length;
+    const len = chunk.byteLength;
     let pos = 0;
-    const nextLine = (): string | null => {
+    const nextHeaderLine = (): string | null => {
         if (pos >= len) return null;
-        const nl = text.indexOf('\n', pos);
-        if (nl < 0) {
-            const line = text.slice(pos).replace(/\r$/, '');
-            pos = len;
-            return line;
-        }
-        const line = text.charCodeAt(nl - 1) === 13 ? text.slice(pos, nl - 1) : text.slice(pos, nl);
-        pos = nl + 1;
-        return line;
+        const start = pos;
+        while (pos < len && chunk[pos] !== 10) pos++;
+        const lineEnd = pos > start && chunk[pos - 1] === 13 ? pos - 1 : pos;
+        if (pos < len) pos++;
+        return Buffer.from(chunk.buffer, chunk.byteOffset + start, lineEnd - start).toString('latin1');
     };
 
     let atomCount = 0;
@@ -1685,18 +2435,18 @@ export function decodeLammpstrjFrame(chunk: Uint8Array, expectedAtoms?: number):
     let atomsCols: string[] | null = null;
 
     while (pos < len) {
-        const line = nextLine();
+        const line = nextHeaderLine();
         if (line === null) break;
         const trimmed = line.trim();
         if (trimmed.startsWith('ITEM: NUMBER OF ATOMS')) {
-            const countLine = nextLine();
+            const countLine = nextHeaderLine();
             atomCount = Number.parseInt(countLine?.trim() ?? '', 10);
         } else if (trimmed.startsWith('ITEM: BOX BOUNDS')) {
             const headerParts = trimmed.slice('ITEM: BOX BOUNDS'.length).trim().split(/\s+/).filter(Boolean);
             const triclinic = headerParts.length >= 3 && headerParts[0] === 'xy' && headerParts[1] === 'xz' && headerParts[2] === 'yz';
-            const bx = (nextLine()?.trim() ?? '').split(/\s+/).map(Number);
-            const by = (nextLine()?.trim() ?? '').split(/\s+/).map(Number);
-            const bz = (nextLine()?.trim() ?? '').split(/\s+/).map(Number);
+            const bx = (nextHeaderLine()?.trim() ?? '').split(/\s+/).map(Number);
+            const by = (nextHeaderLine()?.trim() ?? '').split(/\s+/).map(Number);
+            const bz = (nextHeaderLine()?.trim() ?? '').split(/\s+/).map(Number);
             if (triclinic && bx.length >= 3 && by.length >= 3 && bz.length >= 3) {
                 boxXY = bx[2] || 0;
                 boxXZ = by[2] || 0;
@@ -1738,69 +2488,164 @@ export function decodeLammpstrjFrame(chunk: Uint8Array, expectedAtoms?: number):
     const xScaled = atomsCols[xCol].includes('s');
     const yScaled = atomsCols[yCol].includes('s');
     const zScaled = atomsCols[zCol].includes('s');
+    const anyScaled = xScaled || yScaled || zScaled;
+    const invBoxLenY = boxLenY !== 0 ? 1 / boxLenY : 0;
+    const invBoxLenZ = boxLenZ !== 0 ? 1 / boxLenZ : 0;
 
-    const rawX = new Float32Array(atomCount);
-    const rawY = new Float32Array(atomCount);
-    const rawZ = new Float32Array(atomCount);
-    const rawIds = idCol >= 0 ? new Float64Array(atomCount) : null;
+    // Column role table: 0=skip, 1=id, 2=x, 3=y, 4=z
+    const colRole = new Uint8Array(maxCol + 1);
+    if (idCol >= 0) colRole[idCol] = 1;
+    colRole[xCol] = 2;
+    colRole[yCol] = 3;
+    colRole[zCol] = 4;
+
+    const outRaw = Buffer.allocUnsafeSlow(atomCount * 12);
+    const out = new Float32Array(outRaw.buffer, outRaw.byteOffset, atomCount * 3);
+    const natoms2 = atomCount * 2;
+    let rawIds: Float64Array | null = null;
     let order: Int32Array | null = null;
     let seen: Uint8Array | null = null;
     let validCanonical = idCol >= 0;
     let duplicateOrInvalidId = false;
+    let inOrder = true;
 
     for (let row = 0; row < atomCount; row++) {
-        const line = nextLine();
-        if (line === null) throw new Error(`Truncated LAMMPS atom table at row ${row}.`);
-        let cursor = 0;
-        const lineLen = line.length;
+        if (pos >= len) throw new Error(`Truncated LAMMPS atom table at row ${row}.`);
         let idVal = NaN;
         let xVal = 0, yVal = 0, zVal = 0;
+
         for (let col = 0; col <= maxCol; col++) {
-            while (cursor < lineLen && line.charCodeAt(cursor) <= 32) cursor++;
-            const start = cursor;
-            while (cursor < lineLen && line.charCodeAt(cursor) > 32) cursor++;
-            if (start === cursor) throw new Error(`Missing column ${col} on LAMMPS atom row ${row}.`);
-            if (col === idCol || col === xCol || col === yCol || col === zCol) {
-                const num = Number(line.slice(start, cursor));
-                if (col === idCol) idVal = num;
-                if (col === xCol) xVal = num;
-                if (col === yCol) yVal = num;
-                if (col === zCol) zVal = num;
+            while (pos < len) {
+                const c = chunk[pos];
+                if (c <= 32 && c !== 10 && c !== 13) pos++;
+                else break;
+            }
+            if (pos >= len || chunk[pos] <= 32) {
+                throw new Error(`Missing column ${col} on LAMMPS atom row ${row}.`);
+            }
+            const role = colRole[col];
+            if (role === 0) {
+                while (pos < len && chunk[pos] > 32) pos++;
+            } else if (role === 1) {
+                const start = pos;
+                let v = 0;
+                let ok = true;
+                while (pos < len) {
+                    const c = chunk[pos];
+                    if (c <= 32) break;
+                    const d = c - 48;
+                    if (d >= 0 && d <= 9) {
+                        v = v * 10 + d;
+                        pos++;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok && pos > start && pos - start <= 15) {
+                    idVal = v;
+                } else {
+                    idVal = parseLammpsNumberSlow(chunk, start, len);
+                    pos = lammpsSlowEnd;
+                }
+            } else {
+                const start = pos;
+                let neg = false;
+                let c = chunk[pos];
+                if (c === 45) { neg = true; pos++; }
+                else if (c === 43) { pos++; }
+                let mant = 0;
+                let digits = 0;
+                let exp10 = 0;
+                let anyDigit = false;
+                while (pos < len) {
+                    c = chunk[pos];
+                    const d = c - 48;
+                    if (d >= 0 && d <= 9) {
+                        anyDigit = true;
+                        if (digits < 15) {
+                            mant = mant * 10 + d;
+                            if (mant !== 0) digits++;
+                        } else {
+                            mant = -1;
+                            break;
+                        }
+                        pos++;
+                    } else {
+                        break;
+                    }
+                }
+                if (mant >= 0 && pos < len && c === 46) {
+                    pos++;
+                    while (pos < len) {
+                        c = chunk[pos];
+                        const d = c - 48;
+                        if (d >= 0 && d <= 9) {
+                            anyDigit = true;
+                            if (digits < 15) {
+                                mant = mant * 10 + d;
+                                if (mant !== 0) digits++;
+                                exp10--;
+                            } else {
+                                mant = -1;
+                                break;
+                            }
+                            pos++;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let fval: number;
+                if (anyDigit && mant >= 0 && (pos >= len || chunk[pos] <= 32) && exp10 >= -22) {
+                    fval = exp10 === 0 ? mant : mant / POW10_EXACT[-exp10];
+                    if (neg) fval = -fval;
+                } else {
+                    fval = parseLammpsNumberSlow(chunk, start, len);
+                    pos = lammpsSlowEnd;
+                }
+                if (role === 2) xVal = fval;
+                else if (role === 3) yVal = fval;
+                else zVal = fval;
             }
         }
+        while (pos < len && chunk[pos] !== 10) pos++;
+        if (pos < len) pos++;
+
         if (!Number.isFinite(xVal) || !Number.isFinite(yVal) || !Number.isFinite(zVal)) {
             throw new Error(`Invalid coordinate value on LAMMPS atom row ${row}.`);
         }
 
-        const zs = zScaled ? zVal : (boxLenZ !== 0 ? (zVal - boxLoZ) / boxLenZ : 0);
-        const zCart = zScaled ? zVal * boxLenZ + boxLoZ : zVal;
-        const ys = yScaled ? yVal : (boxLenY !== 0 ? (yVal - boxLoY - zs * boxYZ) / boxLenY : 0);
-        const yCart = yScaled ? yVal * boxLenY + zs * boxYZ + boxLoY : yVal;
-        const xCart = xScaled ? xVal * boxLenX + ys * boxXY + zs * boxXZ + boxLoX : xVal;
-
-        rawX[row] = xCart;
-        rawY[row] = yCart;
-        rawZ[row] = zCart;
-
-        if (rawIds) {
-            rawIds[row] = idVal;
-            if (!Number.isSafeInteger(idVal)) {
-                duplicateOrInvalidId = true;
-                validCanonical = false;
-                order = null;
-                seen = null;
-            }
+        if (!anyScaled) {
+            out[row] = xVal;
+            out[row + atomCount] = yVal;
+            out[row + natoms2] = zVal;
+        } else {
+            const zs = zScaled ? zVal : (boxLenZ !== 0 ? (zVal - boxLoZ) * invBoxLenZ : 0);
+            const zCart = zScaled ? zVal * boxLenZ + boxLoZ : zVal;
+            const ys = yScaled ? yVal : (boxLenY !== 0 ? (yVal - boxLoY - zs * boxYZ) * invBoxLenY : 0);
+            const yCart = yScaled ? yVal * boxLenY + zs * boxYZ + boxLoY : yVal;
+            const xCart = xScaled ? xVal * boxLenX + ys * boxXY + zs * boxXZ + boxLoX : xVal;
+            out[row] = xCart;
+            out[row + atomCount] = yCart;
+            out[row + natoms2] = zCart;
         }
 
-        if (validCanonical) {
-            const dst = idVal - 1;
-            if (dst < 0 || dst >= atomCount) {
-                validCanonical = false;
-                order = null;
-                seen = null;
-            } else if (!order) {
-                if (dst !== row) {
-                    if (dst < row) {
+        if (idCol >= 0) {
+            if (inOrder) {
+                if (idVal === row + 1) continue;
+                inOrder = false;
+                rawIds = new Float64Array(atomCount);
+                for (let k = 0; k < row; k++) rawIds[k] = k + 1;
+                rawIds[row] = idVal;
+                if (!Number.isSafeInteger(idVal)) {
+                    duplicateOrInvalidId = true;
+                    validCanonical = false;
+                } else {
+                    const dst = idVal - 1;
+                    if (dst < 0 || dst >= atomCount) {
+                        validCanonical = false;
+                    } else if (dst < row) {
                         duplicateOrInvalidId = true;
                         validCanonical = false;
                     } else {
@@ -1814,33 +2659,53 @@ export function decodeLammpstrjFrame(chunk: Uint8Array, expectedAtoms?: number):
                         order[row] = dst;
                     }
                 }
-            } else if (seen![dst]) {
-                duplicateOrInvalidId = true;
-                validCanonical = false;
-                order = null;
-                seen = null;
             } else {
-                seen![dst] = 1;
-                order[row] = dst;
+                rawIds![row] = idVal;
+                if (!Number.isSafeInteger(idVal)) {
+                    duplicateOrInvalidId = true;
+                    validCanonical = false;
+                    order = null;
+                    seen = null;
+                } else if (validCanonical) {
+                    const dst = idVal - 1;
+                    if (dst < 0 || dst >= atomCount) {
+                        validCanonical = false;
+                        order = null;
+                        seen = null;
+                    } else if (seen![dst]) {
+                        duplicateOrInvalidId = true;
+                        validCanonical = false;
+                        order = null;
+                        seen = null;
+                    } else {
+                        seen![dst] = 1;
+                        order![row] = dst;
+                    }
+                }
             }
         }
     }
 
-    const out = new Float32Array(atomCount * 3);
-    const xOut = out.subarray(0, atomCount);
-    const yOut = out.subarray(atomCount, atomCount * 2);
-    const zOut = out.subarray(atomCount * 2, atomCount * 3);
+    if (inOrder) {
+        return { atomCount, coords: out };
+    }
+
     if (order && validCanonical) {
+        const reRaw = Buffer.allocUnsafeSlow(atomCount * 12);
+        const reordered = new Float32Array(reRaw.buffer, reRaw.byteOffset, atomCount * 3);
         for (let j = 0; j < atomCount; j++) {
             const dst = order[j];
-            xOut[dst] = rawX[j];
-            yOut[dst] = rawY[j];
-            zOut[dst] = rawZ[j];
+            reordered[dst] = out[j];
+            reordered[dst + atomCount] = out[j + atomCount];
+            reordered[dst + natoms2] = out[j + natoms2];
         }
-    } else if (rawIds && !validCanonical && !duplicateOrInvalidId) {
+        return { atomCount, coords: reordered };
+    }
+
+    if (rawIds && !validCanonical && !duplicateOrInvalidId) {
         const perm = new Int32Array(atomCount);
         for (let k = 0; k < atomCount; k++) perm[k] = k;
-        perm.sort((a, b) => rawIds[a] - rawIds[b]);
+        perm.sort((a, b) => rawIds![a] - rawIds![b]);
         let unique = true;
         for (let k = 1; k < atomCount; k++) {
             if (rawIds[perm[k]] === rawIds[perm[k - 1]]) {
@@ -1849,21 +2714,16 @@ export function decodeLammpstrjFrame(chunk: Uint8Array, expectedAtoms?: number):
             }
         }
         if (unique) {
+            const reRaw = Buffer.allocUnsafeSlow(atomCount * 12);
+            const reordered = new Float32Array(reRaw.buffer, reRaw.byteOffset, atomCount * 3);
             for (let rank = 0; rank < atomCount; rank++) {
                 const src = perm[rank];
-                xOut[rank] = rawX[src];
-                yOut[rank] = rawY[src];
-                zOut[rank] = rawZ[src];
+                reordered[rank] = out[src];
+                reordered[rank + atomCount] = out[src + atomCount];
+                reordered[rank + natoms2] = out[src + natoms2];
             }
-        } else {
-            xOut.set(rawX);
-            yOut.set(rawY);
-            zOut.set(rawZ);
+            return { atomCount, coords: reordered };
         }
-    } else {
-        xOut.set(rawX);
-        yOut.set(rawY);
-        zOut.set(rawZ);
     }
     return { atomCount, coords: out };
 }
@@ -1889,7 +2749,8 @@ export async function openLammpstrjStreamer(
         const cached = getCachedIndex(filePath, 'lammpstrj', fileSize, mtimeMs);
         if (cached) {
             let closed = false;
-            const readFrame = async (frameIndex: number): Promise<Float32Array> => {
+            const readFrame = async (frameIndex: number, signal?: AbortSignal): Promise<Float32Array> => {
+                if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
                 if (closed) throw new Error('Trajectory stream is closed.');
                 assertValidFrameIndex('LAMMPS', frameIndex, cached.offsets.length);
                 const len = cached.byteLengths[frameIndex];
@@ -1897,6 +2758,7 @@ export async function openLammpstrjStreamer(
                 try {
                     const got = await readExact(handle, slot.buf, cached.offsets[frameIndex], len);
                     if (got < len) throw new Error(`Unexpected EOF reading LAMMPS frame ${frameIndex}.`);
+                    if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
                     return decodeLammpstrjFrame(slot.buf, cached.atomCount).coords;
                 } finally {
                     slot.release();
@@ -1994,13 +2856,14 @@ export async function openLammpstrjStreamer(
         }
 
         const indexingDone = scan.startBackground();
-        const readFrame = async (frameIndex: number): Promise<Float32Array> => {
-            await scan.ensureFrame(frameIndex);
+        const readFrame = async (frameIndex: number, signal?: AbortSignal): Promise<Float32Array> => {
+            await scan.ensureFrame(frameIndex, signal);
             const len = byteLengths.at(frameIndex);
             const slot = scratch.acquire(len);
             try {
                 const got = await readExact(handle, slot.buf, offsets.at(frameIndex), len);
                 if (got < len) throw new Error(`Unexpected EOF reading LAMMPS frame ${frameIndex}.`);
+                if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
                 return decodeLammpstrjFrame(slot.buf, atomCount).coords;
             } finally {
                 slot.release();

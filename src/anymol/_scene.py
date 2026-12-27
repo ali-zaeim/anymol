@@ -9,6 +9,7 @@ import numbers
 import operator
 import pathlib
 import re
+import sys
 from collections.abc import Collection, Sequence
 from copy import deepcopy
 from typing import Any, Literal, Optional, Union, get_args
@@ -305,16 +306,47 @@ def _check_safe_int(value: int, key: str) -> int:
 
 def _is_int_ndarray(value: Any) -> bool:
     dtype = getattr(value, "dtype", None)
-    return (
-        dtype is not None
-        and getattr(value, "ndim", None) == 1
-        and getattr(dtype, "kind", None) in ("i", "u")
-        and callable(getattr(value, "tolist", None))
-    )
+    if (
+        dtype is None
+        or getattr(value, "ndim", None) != 1
+        or getattr(dtype, "kind", None) not in ("i", "u")
+        or not callable(getattr(value, "tolist", None))
+    ):
+        return False
+    np_mod = sys.modules.get("numpy")
+    if np_mod is not None:
+        if type(value) is np_mod.ndarray:
+            return True
+        ma_mod = getattr(np_mod, "ma", None)
+        masked_cls = getattr(ma_mod, "MaskedArray", None)
+        if masked_cls is not None and isinstance(value, masked_cls):
+            return False
+    return True
 
 
 def _atom_indices(value: Any) -> Union[int, list[int]]:
     message = "Selection `atom_index` must be an integer or a sequence of integers."
+    if type(value) is int:
+        if 0 <= value <= _MAX_SAFE_INT:
+            return value
+        iv = _check_safe_int(value, "atom_index")
+        if iv < 0:
+            raise ValueError("Selection `atom_index` values must not be negative.")
+        return iv
+    if _is_int_ndarray(value):
+        if len(value) == 0:
+            return []
+        if int(value.min()) >= 0 and int(value.max()) <= _MAX_SAFE_INT:
+            return value.tolist()
+    elif type(value) in (list, tuple):
+        if not value:
+            return []
+        if (
+            set(map(type, value)) == {int}
+            and min(value) >= 0
+            and max(value) <= _MAX_SAFE_INT
+        ):
+            return list(value)
     if isinstance(value, (str, bytes, bytearray, dict)):
         raise TypeError(message)
     single = isinstance(value, numbers.Integral)
@@ -336,6 +368,22 @@ def _atom_indices(value: Any) -> Union[int, list[int]]:
 
 def _int_or_ints(value: Any, key: str) -> Union[int, list[int]]:
     message = f"Selection `{key}` must be an integer or a sequence of integers."
+    if type(value) is int:
+        return _check_safe_int(value, key)
+    if _is_int_ndarray(value):
+        if len(value) == 0:
+            return []
+        if -_MAX_SAFE_INT <= int(value.min()) and int(value.max()) <= _MAX_SAFE_INT:
+            return value.tolist()
+    elif type(value) in (list, tuple):
+        if not value:
+            return []
+        if (
+            set(map(type, value)) == {int}
+            and -_MAX_SAFE_INT <= min(value)
+            and max(value) <= _MAX_SAFE_INT
+        ):
+            return list(value)
     if isinstance(value, (str, bytes, bytearray, dict, bool)):
         raise TypeError(message)
     if isinstance(value, numbers.Integral):
@@ -733,7 +781,7 @@ def representation_options(
         }
     return {
         "type": type,
-        "selection": deepcopy(normalized_selection),
+        "selection": normalized_selection,
         "color": None if color is None else coerce_color(color),
         "color_theme": color_theme,
         "opacity": opacity,

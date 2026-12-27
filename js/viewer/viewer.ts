@@ -5,7 +5,7 @@ import type { PluginContext } from 'molstar/lib/mol-plugin/context';
 import type { LociLabelProvider } from 'molstar/lib/mol-plugin-state/manager/loci-label';
 import type { TrajectoryControls } from '../playback/controls.ts';
 import { loadTrajectoryStructure } from '../playback/coordinate-model.ts';
-import type { FrameBackend } from '../playback/backends.ts';
+import type { CoordinateBackend, FrameBackend } from '../playback/backends.ts';
 import { TrajectoryPlayback } from '../playback/playback.ts';
 import type { PlaybackInput, PlaybackPatch } from '../playback/playback.ts';
 import type { DeferredCoordinates } from '../playback/trajectory.ts';
@@ -19,7 +19,9 @@ import {
 import { RepresentationController } from '../scene/representations.ts';
 import { defaultSceneSnapshot, nothingApplied, Scene } from '../scene/scene.ts';
 import type { ScenePart, SceneSession } from '../scene/scene.ts';
+import { selectionExpression, SelectionScriptError } from '../scene/selections.ts';
 import { getStructureSource, loadSource, resolveSourceFiles } from './sources.ts';
+import type { FileLoad } from './sources.ts';
 import type {
     CameraState,
     ColorState,
@@ -87,11 +89,23 @@ export interface ViewerAppearance {
     background?: number | 'transparent' | null;
 }
 
+export interface LoadCoordinatesOptions {
+    skipDefaultPreset?: boolean;
+}
+
+export type LoadCoordinatesFn = (
+    plugin: PluginContext,
+    structureSource: FileLoad,
+    getRequestedFrame: () => number,
+    backend: CoordinateBackend,
+    options?: LoadCoordinatesOptions,
+) => Promise<CoordinateBackend | null>;
+
 export interface ViewerOptions {
     controls: TrajectoryControls;
     createPlugin: (showPanels: boolean) => Promise<PluginContext>;
     loadStructure?: typeof loadSource;
-    loadCoordinates?: typeof loadTrajectoryStructure;
+    loadCoordinates?: LoadCoordinatesFn;
     onPlaybackChange?: (patch: PlaybackPatch, immediate: boolean) => void;
     onShown?: (report: ShownReport) => void;
     onCameraChange?: (camera: CameraState) => void;
@@ -126,7 +140,7 @@ export class ViewerController {
     private cleanups: (() => void)[] = [];
     private readonly createPlugin: ViewerOptions['createPlugin'];
     private readonly loadStructure: typeof loadSource;
-    private readonly loadCoordinates: typeof loadTrajectoryStructure;
+    private readonly loadCoordinates: LoadCoordinatesFn;
     private readonly onShown?: ViewerOptions['onShown'];
     private readonly onCameraChange?: ViewerOptions['onCameraChange'];
     private readonly onViewportChange?: ViewerOptions['onViewportChange'];
@@ -413,24 +427,47 @@ export class ViewerController {
             if (source.kind === 'coordinates') {
                 const backend = player.begin(plugin, source, this.fetchFrame);
                 session.own(() => backend.dispose());
-                const structure = getStructureSource(source);
+                let structure = getStructureSource(source);
                 if (!structure || structure.kind !== 'data') {
                     throw new Error('Coordinate trajectory requires a model file.');
                 }
-                trajectory = await this.loadCoordinates(
-                    plugin,
-                    structure,
-                    () => player.clampFrame(player.frame),
-                    backend,
-                );
+                let skipDefaultPreset = this.sceneSnapshot.representations.revision > 0
+                    && !this.sceneSnapshot.representations.keep_defaults;
+                if (skipDefaultPreset) {
+                    try {
+                        for (const spec of this.sceneSnapshot.representations.items) {
+                            selectionExpression(spec.selection);
+                        }
+                    } catch (error) {
+                        if (!(error instanceof SelectionScriptError)) throw error;
+                        skipDefaultPreset = false;
+                    }
+                }
+                if (skipDefaultPreset) session.representations.markDefaultsRemoved();
+                trajectory = skipDefaultPreset
+                    ? await this.loadCoordinates(
+                        plugin,
+                        structure,
+                        () => player.clampFrame(player.frame),
+                        backend,
+                        { skipDefaultPreset: true },
+                    )
+                    : await this.loadCoordinates(
+                        plugin,
+                        structure,
+                        () => player.clampFrame(player.frame),
+                        backend,
+                    );
+                structure = null;
             } else {
-                const loaded = await resolveSourceFiles(source, session.aborts);
+                let loaded = await resolveSourceFiles(source, session.aborts);
                 if (!isCurrent()) return;
                 if (!loaded || loaded.kind === 'coordinates') {
                     this.onFileRequest?.();
                     return;
                 }
                 const trajectoryModel = await this.loadStructure(plugin, loaded);
+                loaded = null;
                 if (trajectoryModel && isCurrent()) {
                     trajectory = player.native(plugin, trajectoryModel);
                     session.own(() => trajectory?.dispose());

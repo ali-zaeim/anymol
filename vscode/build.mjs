@@ -2,15 +2,47 @@ import { copyFile, mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
+import {
+    glslMinifyPlugin,
+    lightweightMarkdownPlugin,
+} from '../js/tools/esbuild-plugins.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '..');
 const args = process.argv.slice(2);
-const watch = args.includes('--watch');
-const stageLicenses = args.includes('--stage-licenses');
-const outdirArg = args.find(arg => arg.startsWith('--outdir='));
-const outdir = outdirArg ? resolve(outdirArg.slice('--outdir='.length)) : resolve(here, 'dist');
-const sourcemap = args.includes('--sourcemap=inline') || watch ? 'inline' : false;
+let watch = false;
+let stageLicenses = false;
+let outdir = resolve(here, 'dist');
+let sourcemap;
+
+for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--watch' || arg === '--watch=true' || arg === '--watch=forever') {
+        watch = true;
+    } else if (arg === '--watch=false') {
+        watch = false;
+    } else if (arg.startsWith('--watch=')) {
+        throw new Error(`Unsupported --watch value: ${arg}`);
+    } else if (arg === '--stage-licenses') {
+        stageLicenses = true;
+    } else if (arg === '--outdir') {
+        const next = args[++i];
+        if (!next) throw new Error('Missing value for --outdir');
+        outdir = resolve(next);
+    } else if (arg.startsWith('--outdir=')) {
+        const value = arg.slice('--outdir='.length);
+        if (!value) throw new Error('Missing value for --outdir=');
+        outdir = resolve(value);
+    } else if (arg === '--sourcemap') {
+        sourcemap = true;
+    } else if (arg.startsWith('--sourcemap=')) {
+        const value = arg.slice('--sourcemap='.length);
+        sourcemap = value === 'true' ? true : value === 'false' ? false : value;
+    }
+}
+if (sourcemap === undefined) {
+    sourcemap = watch ? 'inline' : false;
+}
 
 const hostOptions = {
     entryPoints: [
@@ -43,6 +75,10 @@ const webviewOptions = {
     platform: 'browser',
     target: 'es2022',
     logLevel: 'info',
+    plugins: [
+        glslMinifyPlugin(),
+        lightweightMarkdownPlugin(),
+    ],
 };
 
 await mkdir(outdir, { recursive: true });

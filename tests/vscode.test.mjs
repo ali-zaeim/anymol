@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -48,15 +49,16 @@ const syncCtx = { shouldUpdate: false, update: async () => {} };
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-function findPythonWithMda() {
+function findPythonWithMda({ requireTests = true } = {}) {
     const venvPy = process.platform === 'win32'
         ? join(repoRoot, '.venv', 'Scripts', 'python.exe')
         : join(repoRoot, '.venv', 'bin', 'python');
     const candidates = [venvPy, 'python3', 'python'];
+    const probe = requireTests ? 'import MDAnalysis, MDAnalysisTests' : 'import MDAnalysis';
     for (const cmd of candidates) {
         if (cmd === venvPy && !existsSync(cmd)) continue;
         try {
-            execFileSync(cmd, ['-c', 'import MDAnalysis, MDAnalysisTests'], { stdio: 'ignore' });
+            execFileSync(cmd, ['-c', probe], { stdio: 'ignore' });
             return cmd;
         } catch {
             // Try next candidate.
@@ -1106,3 +1108,703 @@ test('security, Remote-SSH machine settings, parser bounds, and token-gated CORS
         await rm(tmp, { recursive: true, force: true });
     }
 });
+
+function decodeAmtpHeader(bytes) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const headerLen = dv.getUint32(8, true);
+    return JSON.parse(new TextDecoder().decode(bytes.subarray(12, 12 + headerLen)));
+}
+
+test('GROMACS .top fixes: divalent ions, duplicate water fallback, intermolecular_interactions, #if/unclosed #include, atomtypes elements, funct 6, and polymer chainIds', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'anymol-top-reg-'));
+    try {
+        await writeFile(join(tmp, 'unclosed.itp'), [
+            '[ moleculetype ]',
+            'MolIncluded 1',
+            '[ atoms ]',
+            '1 c_at 1 LIG A1 1 0.0',
+            '2 fe_at 1 LIG A2 1 0.0',
+            '3 vs_at 1 LIG A3 1 0.0',
+            '[ bonds ]',
+            '1 2 1',
+            '1 3 6 0.5 1000',
+            '#ifdef UNCLOSED_IN_INCLUDE',
+            '[ atoms ]',
+            '4 c_at 1 BAD A4 1 0.0',
+        ].join('\n'));
+
+        const edgeTop = join(tmp, 'edge_cases.top');
+        await writeFile(edgeTop, [
+            '#define USE_ALT 1',
+            '[ atomtypes ]',
+            'c_at   6  12.011  0.0  A  0.34  0.36',
+            'fe_at 26  55.845  0.0  A  0.25  0.10',
+            'vs_at  0   0.000  0.0  V  0.00  0.00',
+            '#if defined(USE_ALT) && USE_ALT == 1',
+            '#include "unclosed.itp"',
+            '#else',
+            '#include "should_not_be_read.itp"',
+            '#endif',
+            '#if 0',
+            '[ moleculetype ]',
+            'DeadMol 1',
+            '#endif',
+            '[ moleculetype ]',
+            'NoBondMol 1',
+            '[ atoms ]',
+            '1 c_at 1 NB C1 1 0.0',
+            '2 c_at 1 NB C2 1 0.0',
+            '[ intermolecular_interactions ]',
+            '[ bonds ]',
+            '1 2 1',
+            '1 4 1',
+            '[ system ]',
+            'Edge Cases',
+            '[ molecules ]',
+            'MolIncluded 1',
+            'NoBondMol   1',
+            'MG2+        1',
+            'CA2+        1',
+            'ZN2+        1',
+            'SOL         2',
+            'SOL         3',
+        ].join('\n'));
+
+        // 3 (MolIncluded) + 2 (NoBondMol) + 3 (MG2+/CA2+/ZN2+) + (2 + 3) * 4 (4-site SOL fallback) = 28 atoms.
+        const compiled = await compileGromacsTop(edgeTop, { expectedAtomCount: 28 });
+        assert.equal(compiled.atomCount, 28);
+        const header = decodeAmtpHeader(compiled.data);
+        // 1 covalent bond on MolIncluded (funct 6 skipped, intermolecular_interactions isolated from NoBondMol) + 5*2 water bonds = 11.
+        assert.equal(header.bond_count, 11);
+        for (const dirty of ['MG2+', 'CA2+', 'ZN2+', 'MG2', 'CA2', 'ZN2']) {
+            assert.ok(!header.strings.comp_ids.includes(dirty), `unexpected uncleaned ion ${dirty}`);
+        }
+        for (const clean of ['MG', 'CA', 'ZN']) {
+            assert.ok(header.strings.comp_ids.includes(clean), `expected cleaned ion ${clean}`);
+            assert.ok(header.strings.elements.includes(clean), `expected ion element ${clean}`);
+        }
+
+        const edgeModel = (await trajectoryFromColumnarTopology(compiled.data, syncCtx)).representative;
+        const elemByAtomName = new Map();
+        for (let i = 0; i < edgeModel.atomicHierarchy.atoms._rowCount; i++) {
+            const an = edgeModel.atomicHierarchy.atoms.auth_atom_id.value(i);
+            const el = edgeModel.atomicHierarchy.atoms.type_symbol.value(i);
+            elemByAtomName.set(an, el);
+        }
+        assert.equal(elemByAtomName.get('A1'), 'C');
+        assert.equal(elemByAtomName.get('A2'), 'FE');
+        assert.equal(elemByAtomName.get('A3'), 'X');
+
+        // Separate polymer [ moleculetype ] entries & multiple copies receive distinct chainIds.
+        const polyTop = join(tmp, 'polymers.top');
+        await writeFile(polyTop, [
+            '[ moleculetype ]',
+            'ChainAlpha 3',
+            '[ atoms ]',
+            '1 N 1 ALA N 1 -0.4',
+            '2 C 1 ALA CA 1 0.1',
+            '3 C 1 ALA C 1 0.3',
+            '4 N 2 GLY N 2 -0.4',
+            '5 C 2 GLY CA 2 0.4',
+            '[ bonds ]',
+            '1 2 1',
+            '2 3 1',
+            '3 4 1',
+            '4 5 1',
+            '[ moleculetype ]',
+            'ChainBeta 3',
+            '[ atoms ]',
+            '1 N 1 VAL N 1 -0.4',
+            '2 C 1 VAL CA 1 0.1',
+            '3 C 1 VAL C 1 0.3',
+            '4 N 2 LEU N 2 -0.4',
+            '5 C 2 LEU CA 2 0.4',
+            '[ bonds ]',
+            '1 2 1',
+            '2 3 1',
+            '3 4 1',
+            '4 5 1',
+            '[ system ]',
+            'Hetero-trimer',
+            '[ molecules ]',
+            'ChainAlpha 2',
+            'ChainBeta  1',
+            'NA         1',
+        ].join('\n'));
+
+        const polyCompiled = await compileGromacsTop(polyTop);
+        assert.equal(polyCompiled.atomCount, 16);
+        const polyHeader = decodeAmtpHeader(polyCompiled.data);
+        assert.deepEqual(polyHeader.strings.chain_ids, ['', 'A', 'B', 'C']);
+
+        const polyModel = (await trajectoryFromColumnarTopology(polyCompiled.data, syncCtx)).representative;
+        const polymerAuthChains = [];
+        for (let c = 0; c < polyModel.atomicHierarchy.chains._rowCount; c++) {
+            const eIdx = polyModel.entities.getEntityIndex(polyModel.atomicHierarchy.chains.label_entity_id.value(c));
+            if (polyModel.entities.data.type.value(eIdx) === 'polymer') {
+                polymerAuthChains.push(polyModel.atomicHierarchy.chains.auth_asym_id.value(c));
+            }
+        }
+        assert.deepEqual(polymerAuthChains, ['A', 'B', 'C']);
+    } finally {
+        await rm(tmp, { recursive: true, force: true });
+    }
+});
+
+test('rapid-scrub AbortSignal cancellation on StreamerWorkerPool and LoopbackFrameServer, plus OPTIONS Access-Control-Max-Age', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'anymol-abort-reg-'));
+    try {
+        // 1. LoopbackFrameServer: OPTIONS Access-Control-Max-Age and client-disconnect AbortSignal propagation.
+        const srv = new LoopbackFrameServer();
+        try {
+            let pendingResolve = null;
+            let pendingReject = null;
+            let lastSignal = null;
+            const controlledStreamer = {
+                atomCount: 1,
+                frameCount: 2,
+                indexingDone: Promise.resolve(2),
+                async readFrame() { return new Float32Array([1, 2, 3]); },
+                readCompactFrame(_frameIndex, signal) {
+                    lastSignal = signal;
+                    return new Promise((resolvePromise, rejectPromise) => {
+                        pendingResolve = resolvePromise;
+                        pendingReject = rejectPromise;
+                    });
+                },
+                async close() {},
+            };
+            const { token } = await srv.register(controlledStreamer);
+
+            const optHeaders = new Map();
+            let optCode = 0;
+            await new Promise(done => {
+                srv.handleRequest(
+                    { method: 'OPTIONS', url: `/${token}/frames/0`, headers: {}, destroyed: false },
+                    {
+                        writableEnded: false,
+                        setHeader(k, v) { optHeaders.set(String(k).toLowerCase(), String(v)); },
+                        writeHead(c) { optCode = c; },
+                        end() { this.writableEnded = true; done(); },
+                    },
+                );
+            });
+            assert.equal(optCode, 204);
+            assert.equal(optHeaders.get('access-control-max-age'), '86400');
+
+            // Aborting on client disconnect before readCompactFrame resolves suppresses response writes.
+            const req1 = new EventEmitter();
+            Object.assign(req1, { method: 'GET', url: `/${token}/frames/0`, headers: {}, destroyed: false });
+            let ended1 = false;
+            srv.handleRequest(req1, {
+                writableEnded: false,
+                setHeader() {},
+                writeHead() {},
+                end() { this.writableEnded = true; ended1 = true; },
+            });
+            assert.ok(lastSignal instanceof AbortSignal);
+            assert.equal(lastSignal.aborted, false);
+            req1.emit('close');
+            assert.equal(lastSignal.aborted, true);
+            pendingResolve({ encoding: 'float32', data: new Float32Array([1, 2, 3]), byteLength: 12 });
+            await new Promise(r => setImmediate(r));
+            assert.equal(ended1, false, 'aborted request must not write response after late resolve');
+
+            // Late rejection after disconnect abort is also ignored cleanly.
+            const req2 = new EventEmitter();
+            Object.assign(req2, { method: 'GET', url: `/${token}/frames/1`, headers: {}, destroyed: false });
+            let ended2 = false;
+            srv.handleRequest(req2, {
+                writableEnded: false,
+                setHeader() {},
+                writeHead() {},
+                end() { this.writableEnded = true; ended2 = true; },
+            });
+            req2.emit('close');
+            assert.equal(lastSignal.aborted, true);
+            pendingReject(new Error('late failure after disconnect'));
+            await new Promise(r => setImmediate(r));
+            assert.equal(ended2, false, 'aborted request must not write error response after late reject');
+        } finally {
+            await srv.dispose();
+        }
+
+        // 2. StreamerWorkerPool: pre-aborted signal and rapid-scrub cancellation burst.
+        const xtcPath = join(tmp, 'scrub.xtc');
+        const nFrames = 12;
+        const frameBytes = 56 + 2 * 12;
+        const xtcBuf = new Uint8Array(frameBytes * nFrames);
+        for (let f = 0; f < nFrames; f++) {
+            const dv = new DataView(xtcBuf.buffer, f * frameBytes, frameBytes);
+            dv.setInt32(0, 1995, false);
+            dv.setInt32(4, 2, false);
+            dv.setInt32(8, f, false);
+            dv.setFloat32(12, f, false);
+            dv.setInt32(52, 2, false);
+            dv.setFloat32(56, f * 0.1, false);
+            dv.setFloat32(68, f * 0.2, false);
+        }
+        await writeFile(xtcPath, xtcBuf);
+
+        const workerScript = resolve(repoRoot, 'vscode/dist/streamer-worker.js');
+        assert.ok(existsSync(workerScript), 'vscode/dist/streamer-worker.js must exist');
+        const pool = new StreamerWorkerPool(workerScript);
+        try {
+            const streamer = await pool.open(xtcPath, 'xtc');
+            assert.ok(streamer);
+            await streamer.indexingDone;
+
+            const preAborted = new AbortController();
+            preAborted.abort();
+            await assert.rejects(() => streamer.readCompactFrame(0, preAborted.signal), /aborted/i);
+
+            const controllers = Array.from({ length: 10 }, () => new AbortController());
+            const reads = controllers.map((ac, f) => streamer.readCompactFrame(f, ac.signal));
+            for (let f = 0; f < 9; f++) controllers[f].abort();
+            const settled = await Promise.allSettled(reads);
+
+            for (let f = 0; f < 9; f++) {
+                assert.equal(settled[f].status, 'rejected', `scrubbed frame ${f} should reject`);
+                assert.match(settled[f].reason.message, /aborted/i);
+            }
+            assert.equal(settled[9].status, 'fulfilled', 'final target frame 9 should succeed');
+            const f9 = settled[9].value.encoding === 'uint16'
+                ? decodeCoordinates(
+                    {
+                        encoding: 'uint16',
+                        atom_count: 2,
+                        origin: settled[9].value.origin,
+                        scale: settled[9].value.scale,
+                    },
+                    settled[9].value.data,
+                )
+                : settled[9].value.data;
+            assert.ok(Math.abs(f9[0] - 9.0) < 1e-4);
+            assert.ok(Math.abs(f9[1] - 18.0) < 1e-4);
+
+            // Subsequent uncancelled read confirms worker queue & activeReads stayed healthy.
+            const followUp = await streamer.readCompactFrame(4);
+            const f4 = followUp.encoding === 'uint16'
+                ? decodeCoordinates(
+                    { encoding: 'uint16', atom_count: 2, origin: followUp.origin, scale: followUp.scale },
+                    followUp.data,
+                )
+                : followUp.data;
+            assert.ok(Math.abs(f4[0] - 4.0) < 1e-4);
+            assert.ok(Math.abs(f4[1] - 8.0) < 1e-4);
+        } finally {
+            await pool.dispose();
+        }
+    } finally {
+        await rm(tmp, { recursive: true, force: true });
+    }
+});
+
+test('loadGromacsTpr surfaces EOFError/parse errors on empty and truncated .tpr files and resolves relative paths', async t => {
+    const pythonWithTests = findPythonWithMda({ requireTests: true });
+    const python = pythonWithTests ?? findPythonWithMda({ requireTests: false });
+    if (!python) {
+        t.skip('Python with MDAnalysis is not available.');
+        return;
+    }
+
+    const tmp = await mkdtemp(join(tmpdir(), 'anymol-tpr-err-'));
+    try {
+        const emptyTpr = join(tmp, 'empty.tpr');
+        await writeFile(emptyTpr, new Uint8Array(0));
+
+        let tprReal = null;
+        if (pythonWithTests) {
+            tprReal = execFileSync(
+                pythonWithTests,
+                ['-c', 'from MDAnalysis.tests import datafiles as df; print(df.TPR)'],
+                { encoding: 'utf8' },
+            ).trim();
+        }
+
+        const truncTpr = join(tmp, 'truncated.tpr');
+        if (tprReal) {
+            const fullBytes = await readFile(tprReal);
+            await writeFile(truncTpr, fullBytes.subarray(0, Math.min(256, fullBytes.byteLength)));
+        } else {
+            await writeFile(truncTpr, Buffer.from([0, 0, 0, 12, ...Buffer.from('VERSION 2020'), 0, 0, 0, 0]));
+        }
+
+        // Relative paths must resolve against process.cwd() rather than the Python subprocess cwd (tmpdir).
+        const relEmpty = relative(process.cwd(), emptyTpr);
+        assert.equal(isAbsolute(relEmpty), false);
+
+        const checks = [
+            ...[true, false].flatMap(includeCoordinates => [
+                assert.rejects(
+                    () => loadGromacsTpr(emptyTpr, { pythonPath: python, includeCoordinates }),
+                    err => /Failed to read GROMACS \.tpr file:.*EOFError/i.test(err.message)
+                        && !/requires either GROMACS/i.test(err.message),
+                ),
+                assert.rejects(
+                    () => loadGromacsTpr(truncTpr, { pythonPath: python, includeCoordinates }),
+                    err => /Failed to read GROMACS \.tpr file:/i.test(err.message)
+                        && (!tprReal || /EOFError/i.test(err.message))
+                        && !/requires either GROMACS/i.test(err.message),
+                ),
+            ]),
+            assert.rejects(
+                () => loadGromacsTpr(relEmpty, { pythonPath: python, includeCoordinates: false }),
+                err => /Failed to read GROMACS \.tpr file:.*EOFError/i.test(err.message)
+                    && !/FileNotFoundError/i.test(err.message),
+            ),
+        ];
+
+        if (tprReal) {
+            const relReal = relative(process.cwd(), tprReal);
+            assert.equal(isAbsolute(relReal), false);
+            checks.push(
+                loadGromacsTpr(relReal, { pythonPath: python, includeCoordinates: false }).then(loaded => {
+                    assert.ok(loaded.atomCount > 0);
+                    assert.equal(loaded.model.format, 'anymol-topology');
+                }),
+            );
+        }
+
+        await Promise.all(checks);
+    } finally {
+        await rm(tmp, { recursive: true, force: true });
+    }
+});
+
+function buildSyntheticTrrRecord(natoms, coordsNm, { hasCoords = true, hasVel = true, hasForce = false, step = 0 } = {}) {
+    const version = Buffer.from('GMX_trn_file', 'ascii');
+    const coordBytes = hasCoords ? natoms * 3 * 4 : 0;
+    const velBytes = hasVel ? natoms * 3 * 4 : 0;
+    const forceBytes = hasForce ? natoms * 3 * 4 : 0;
+    const headerBytes = 12 + version.length + 52 + 8; // 84 bytes
+    const buf = new Uint8Array(headerBytes + coordBytes + velBytes + forceBytes);
+    const dv = new DataView(buf.buffer);
+    dv.setInt32(0, 1993, false);
+    dv.setInt32(4, 13, false);
+    dv.setInt32(8, version.length, false);
+    buf.set(version, 12);
+    const sizesStart = 12 + version.length;
+    dv.setInt32(sizesStart + 28, coordBytes, false);
+    dv.setInt32(sizesStart + 32, velBytes, false);
+    dv.setInt32(sizesStart + 36, forceBytes, false);
+    dv.setInt32(sizesStart + 40, natoms, false);
+    dv.setInt32(sizesStart + 44, step, false);
+    dv.setFloat32(sizesStart + 52, step * 0.5, false);
+    dv.setFloat32(sizesStart + 56, 0, false);
+
+    let off = headerBytes;
+    if (hasCoords) {
+        for (let i = 0; i < natoms * 3; i++) {
+            dv.setFloat32(off + i * 4, coordsNm[i], false);
+        }
+        off += coordBytes;
+    }
+    if (hasVel) {
+        for (let i = 0; i < natoms * 3; i++) {
+            dv.setFloat32(off + i * 4, 99.9, false);
+        }
+        off += velBytes;
+    }
+    if (hasForce) {
+        for (let i = 0; i < natoms * 3; i++) {
+            dv.setFloat32(off + i * 4, -88.8, false);
+        }
+    }
+    return buf;
+}
+
+function assertPlanarCoordsMatchNm(got, expectedNm, natoms, label) {
+    assert.equal(got.length, natoms * 3, `${label}: length`);
+    for (let a = 0; a < natoms; a++) {
+        assert.ok(Math.abs(got[a] - expectedNm[a * 3] * 10) < 1e-3, `${label}: atom ${a} x`);
+        assert.ok(Math.abs(got[natoms + a] - expectedNm[a * 3 + 1] * 10) < 1e-3, `${label}: atom ${a} y`);
+        assert.ok(Math.abs(got[natoms * 2 + a] - expectedNm[a * 3 + 2] * 10) < 1e-3, `${label}: atom ${a} z`);
+    }
+}
+
+test('openTrrStreamer handles mixed-frequency TRR files via uniform-stride validation (<=64 frames) and lazy fallback (>64 frames)', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'anymol-trr-mixed-'));
+    try {
+        clearTrajectoryIndexCache();
+        const natoms = 2;
+        const makeCoords = id => [
+            id * 0.1 + 0.01, id * 0.2 + 0.02, id * 0.3 + 0.03,
+            id * 0.1 + 1.01, id * 0.2 + 1.02, id * 0.3 + 1.03,
+        ];
+
+        // 1. Small mixed-frequency TRR (6 records <= 64, total bytes exact multiple of frame 0 stride):
+        //    records 0, 1, 4, 5 are 132B (coords+vel), record 2 is 108B (vel-only, omits coords),
+        //    record 3 is 156B (coords+vel+force; 108 + 156 = 2 * 132 so fileSize % 132 === 0).
+        const smallRecords = [];
+        const smallExpected = [];
+        for (let r = 0; r < 6; r++) {
+            if (r === 2) {
+                smallRecords.push(buildSyntheticTrrRecord(natoms, null, { hasCoords: false, hasVel: true, step: r }));
+            } else if (r === 3) {
+                const c = makeCoords(r);
+                smallExpected.push(c);
+                smallRecords.push(buildSyntheticTrrRecord(natoms, c, { hasCoords: true, hasVel: true, hasForce: true, step: r }));
+            } else {
+                const c = makeCoords(r);
+                smallExpected.push(c);
+                smallRecords.push(buildSyntheticTrrRecord(natoms, c, { hasCoords: true, hasVel: true, step: r }));
+            }
+        }
+        const smallBuf = Buffer.concat(smallRecords);
+        assert.equal(smallBuf.byteLength, 6 * 132);
+        const smallPath = join(tmp, 'mixed-small.trr');
+        await writeFile(smallPath, smallBuf);
+
+        const smallStreamer = await openTrrStreamer(smallPath);
+        try {
+            assert.equal(smallStreamer.atomCount, natoms);
+            assert.equal(await smallStreamer.indexingDone, 5);
+            assert.equal(smallStreamer.frameCount, 5);
+            for (let f = 0; f < smallExpected.length; f++) {
+                const coords = await smallStreamer.readFrame(f);
+                assertPlanarCoordsMatchNm(coords, smallExpected[f], natoms, `small frame ${f}`);
+            }
+            await assert.rejects(() => smallStreamer.readFrame(5), RangeError);
+        } finally {
+            await smallStreamer.close();
+        }
+
+        // 2. Large mixed-frequency TRR (70 records > 64, fileSize === 70 * 132):
+        //    sampled open-time offsets (0, 1, 2, 35, 69) all have uniform 132B coord+vel headers,
+        //    while record 10 omits coords (108B vel-only) and record 11 has coords+vel+force (156B).
+        //    Reading frame 10 must detect the header mismatch and trigger lazy fallback scan cleanly.
+        const largeRecords = [];
+        const largeExpected = [];
+        for (let r = 0; r < 70; r++) {
+            if (r === 10) {
+                largeRecords.push(buildSyntheticTrrRecord(natoms, null, { hasCoords: false, hasVel: true, step: r }));
+            } else if (r === 11) {
+                const c = makeCoords(r);
+                largeExpected.push(c);
+                largeRecords.push(buildSyntheticTrrRecord(natoms, c, { hasCoords: true, hasVel: true, hasForce: true, step: r }));
+            } else {
+                const c = makeCoords(r);
+                largeExpected.push(c);
+                largeRecords.push(buildSyntheticTrrRecord(natoms, c, { hasCoords: true, hasVel: true, step: r }));
+            }
+        }
+        const largeBuf = Buffer.concat(largeRecords);
+        assert.equal(largeBuf.byteLength, 70 * 132);
+        const largePath = join(tmp, 'mixed-large.trr');
+        await writeFile(largePath, largeBuf);
+
+        const progressEvents = [];
+        const largeStreamer = await openTrrStreamer(largePath, {
+            onFrameCount: (count, done) => progressEvents.push([count, done]),
+        });
+        try {
+            assert.equal(largeStreamer.atomCount, natoms);
+            assert.equal(largeStreamer.frameCount, 70);
+
+            // Fast-path read before hitting the anomaly.
+            assertPlanarCoordsMatchNm(await largeStreamer.readFrame(0), largeExpected[0], natoms, 'large fast frame 0');
+
+            // Reading index 10 hits record 10 (vel-only), triggering lazy fallback scan to 69 coord frames.
+            const frame10 = await largeStreamer.readFrame(10);
+            assert.equal(largeStreamer.frameCount, 69);
+            assert.deepEqual(progressEvents.at(-1), [69, true]);
+            assertPlanarCoordsMatchNm(frame10, largeExpected[10], natoms, 'large fallback frame 10');
+
+            // Verify every single coordinate frame reads accurately with zero corruption.
+            for (let f = 0; f < largeExpected.length; f++) {
+                const coords = await largeStreamer.readFrame(f);
+                assertPlanarCoordsMatchNm(coords, largeExpected[f], natoms, `large frame ${f}`);
+            }
+            await assert.rejects(() => largeStreamer.readFrame(69), RangeError);
+        } finally {
+            await largeStreamer.close();
+        }
+    } finally {
+        await rm(tmp, { recursive: true, force: true });
+    }
+});
+
+test('GROMACS .top mass-to-element guards cover united-atom carbons, HMR hydrogens, Martini S-beads, and atnum=0 positive-mass atoms', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'anymol-top-mass-'));
+    try {
+        const topPath = join(tmp, 'mass_guards.top');
+        await writeFile(topPath, [
+            '[ atomtypes ]',
+            'CH2       14.027   0.0  A  0.39  0.41',
+            'CS2       14.027   0.0  A  0.39  0.41',
+            'LP2       14.027   0.0  A  0.39  0.41',
+            'GEN_UA    14.027   0.0  A  0.39  0.41',
+            'H_HMR4     4.032   0.0  A  0.10  0.05',
+            'H_HMR3     3.024   0.0  A  0.10  0.05',
+            'HE_GAS     4.0026  0.0  A  0.25  0.08',
+            'SP1       45.000   0.0  A  0.43  3.00',
+            'CG_GEN    45.000   0.0  A  0.43  3.00',
+            'Z0_S    0 32.060   0.0  A  0.35  0.80',
+            'Z0_ION  0 500.00   0.0  A  0.35  0.80',
+            'Z0_OV   0  0.000   0.0  A  0.00  0.00',
+            'Z0_VIR  0  0.000   0.0  A  0.00  0.00',
+            '[ moleculetype ]',
+            'GuardMix 1',
+            '[ atoms ]',
+            ' 1 CH2     1 LIG U1   1 0.0',
+            ' 2 CS2     1 LIG U2   1 0.0',
+            ' 3 LP2     1 LIG U3   1 0.0',
+            ' 4 GEN_UA  1 LIG C14  1 0.0',
+            ' 5 H_HMR4  1 LIG 1HB  1 0.0',
+            ' 6 H_HMR3  1 LIG 2HA  1 0.0',
+            ' 7 HE_GAS  2 HE  HE   2 0.0',
+            ' 8 SP1     3 LIG B1   3 0.0',
+            ' 9 CG_GEN  3 LIG R1   3 0.0',
+            '10 Z0_S    4 LIG X1   4 0.0',
+            '11 Z0_ION  5 CL  CL   5 0.0',
+            '12 Z0_OV   6 LIG O1   6 0.0 15.999',
+            '13 Z0_VIR  6 LIG V0   6 0.0',
+            '[ system ]',
+            'Mass Guards',
+            '[ molecules ]',
+            'GuardMix 1',
+        ].join('\n'));
+
+        const compiled = await compileGromacsTop(topPath);
+        assert.equal(compiled.atomCount, 13);
+        const model = (await trajectoryFromColumnarTopology(compiled.data, syncCtx)).representative;
+        const elemByAtom = new Map();
+        for (let i = 0; i < model.atomicHierarchy.atoms._rowCount; i++) {
+            elemByAtom.set(
+                model.atomicHierarchy.atoms.auth_atom_id.value(i),
+                model.atomicHierarchy.atoms.type_symbol.value(i),
+            );
+        }
+
+        // United-atom carbons (~14.027 Da -> C, not N)
+        assert.equal(elemByAtom.get('U1'), 'C');
+        assert.equal(elemByAtom.get('U2'), 'C');
+        assert.equal(elemByAtom.get('U3'), 'C');
+        assert.equal(elemByAtom.get('C14'), 'C');
+
+        // HMR heavy hydrogens (3-4 Da -> H, not HE), while genuine helium remains HE
+        assert.equal(elemByAtom.get('1HB'), 'H');
+        assert.equal(elemByAtom.get('2HA'), 'H');
+        assert.equal(elemByAtom.get('HE'), 'HE');
+
+        // Martini S-beads (45 Da -> X, not SC)
+        assert.equal(elemByAtom.get('B1'), 'X');
+        assert.equal(elemByAtom.get('R1'), 'X');
+
+        // atnum=0 with positive mass + ptype='A' resolves by mass/name instead of 'X'; zero-mass remains 'X'
+        assert.equal(elemByAtom.get('X1'), 'S');
+        assert.equal(elemByAtom.get('CL'), 'CL');
+        assert.equal(elemByAtom.get('O1'), 'O');
+        assert.equal(elemByAtom.get('V0'), 'X');
+    } finally {
+        await rm(tmp, { recursive: true, force: true });
+    }
+});
+
+test('GROMACS .top #if preprocessor evaluates arithmetic, hex literals, and chained macro definitions', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'anymol-top-if-'));
+    try {
+        const topPath = join(tmp, 'preproc.top');
+        await writeFile(topPath, [
+            '#define A 4',
+            '#define B A',
+            '#define COMBINED (B * 3 + 4)',
+            '#define CYC1 CYC2',
+            '#define CYC2 CYC1',
+            '[ moleculetype ]',
+            'PreprocMol 1',
+            '[ atoms ]',
+            '#if B == 4 && A + B * 2 == 12',
+            '1 C 1 LIG CHAIN_OK 1 0.0',
+            '#else',
+            '1 C 1 LIG CHAIN_BAD 1 0.0',
+            '#endif',
+            '#if (10 - 3) * 2 / 3 == 4',
+            '2 C 1 LIG ARITH_OK 1 0.0',
+            '#else',
+            '2 C 1 LIG ARITH_BAD 1 0.0',
+            '#endif',
+            '#if 0x10 == 16 && COMBINED == 0x10 && (0X20 - 0x10) / 0x4 == B',
+            '3 C 1 LIG HEX_OK 1 0.0',
+            '#else',
+            '3 C 1 LIG HEX_BAD 1 0.0',
+            '#endif',
+            '#if 0x10 == 10',
+            '4 C 1 LIG BAD_BRANCH_1 1 0.0',
+            '#elif B - A != 0',
+            '4 C 1 LIG BAD_BRANCH_2 1 0.0',
+            '#elif (B + A) / 2 == 0x4',
+            '4 C 1 LIG ELIF_OK 1 0.0',
+            '#else',
+            '4 C 1 LIG BAD_BRANCH_3 1 0.0',
+            '#endif',
+            '#if CYC1 == 0',
+            '5 C 1 LIG CYCLE_OK 1 0.0',
+            '#endif',
+            '[ system ]',
+            'Preprocessor Expressions',
+            '[ molecules ]',
+            'PreprocMol 1',
+        ].join('\n'));
+
+        const compiled = await compileGromacsTop(topPath);
+        assert.equal(compiled.atomCount, 5);
+        const header = decodeAmtpHeader(compiled.data);
+        assert.deepEqual(
+            [...header.strings.atom_names].sort(),
+            ['ARITH_OK', 'CHAIN_OK', 'CYCLE_OK', 'ELIF_OK', 'HEX_OK'],
+        );
+    } finally {
+        await rm(tmp, { recursive: true, force: true });
+    }
+});
+
+test('StreamerWorkerPool.open() rejects cleanly after dispose() without invoking fallbackOpen', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'anymol-pool-disposed-'));
+    try {
+        const workerScript = resolve(repoRoot, 'vscode/dist/streamer-worker.js');
+
+        // 1. Disposed pool with valid worker script must reject and never invoke fallbackOpen.
+        let fallbackCalls = 0;
+        const fallbackSpy = async () => {
+            fallbackCalls++;
+            return null;
+        };
+        const poolWithScript = new StreamerWorkerPool(workerScript, fallbackSpy);
+        await poolWithScript.dispose();
+        await assert.rejects(() => poolWithScript.open(join(tmp, 'missing.xtc'), 'xtc'), /disposed/i);
+        assert.equal(fallbackCalls, 0);
+
+        // 2. Disposed pool without a valid worker script (would otherwise use fallbackOpen) must still reject.
+        const poolFallbackOnly = new StreamerWorkerPool(join(tmp, 'no-such-worker.js'), fallbackSpy);
+        await poolFallbackOnly.dispose();
+        await assert.rejects(() => poolFallbackOnly.open(join(tmp, 'missing.xtc'), 'xtc'), /disposed/i);
+        assert.equal(fallbackCalls, 0);
+
+        // 3. Pool that spawned a live worker, then disposed, must reject subsequent open() without fallbackOpen.
+        assert.ok(existsSync(workerScript), 'vscode/dist/streamer-worker.js must exist');
+        const xtcPath = join(tmp, 'tiny.xtc');
+        const frameBytes = 56 + 2 * 12;
+        const xtcBuf = new Uint8Array(frameBytes);
+        const dv = new DataView(xtcBuf.buffer);
+        dv.setInt32(0, 1995, false);
+        dv.setInt32(4, 2, false);
+        dv.setInt32(8, 0, false);
+        dv.setFloat32(12, 0, false);
+        dv.setInt32(52, 2, false);
+        await writeFile(xtcPath, xtcBuf);
+
+        const activePool = new StreamerWorkerPool(workerScript, fallbackSpy);
+        const opened = await activePool.open(xtcPath, 'xtc');
+        assert.ok(opened);
+        await opened.close();
+        await activePool.dispose();
+        await assert.rejects(() => activePool.open(xtcPath, 'xtc'), /disposed/i);
+        assert.equal(fallbackCalls, 0);
+    } finally {
+        await rm(tmp, { recursive: true, force: true });
+    }
+});
+
+

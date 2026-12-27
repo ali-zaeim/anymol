@@ -1216,3 +1216,248 @@ def test_scene_trajectory_frame_handling():
     static = MolView(content="ATOM\nEND\n", format="pdb")
     static.set_scene(scene)
     assert "frame" not in static.get_scene()
+
+
+def test_sources_http_options_smuggling_cors_sanitization_and_buffer_normalization(
+    tmp_path,
+):
+    np = pytest.importorskip("numpy")
+
+    sample = tmp_path / "sample.pdb"
+    sample.write_bytes(b"ATOM\n")
+    served_url = _sources.serve_file(sample)
+    try:
+        # 1. OPTIONS with Content-Length or Transfer-Encoding returns 400 + Connection: close.
+        for smuggle_headers in (
+            {"Content-Length": "4"},
+            {"Transfer-Encoding": "chunked"},
+        ):
+            status, headers, body = _loopback_request(
+                served_url, method="OPTIONS", headers=smuggle_headers
+            )
+            assert status == 400
+            assert headers.get("connection") == "close"
+            assert "access-control-allow-origin" not in headers
+            assert body == b""
+
+        # 2. Valid OPTIONS preflight returns 204 with NO Content-Length header.
+        ok_status, ok_headers, ok_body = _loopback_request(
+            served_url,
+            method="OPTIONS",
+            headers={"Access-Control-Request-Headers": "X-Custom, Content-Type"},
+        )
+        assert ok_status == 204
+        assert "content-length" not in ok_headers
+        assert (
+            ok_headers.get("access-control-allow-headers") == "X-Custom, Content-Type"
+        )
+        assert ok_body == b""
+
+        # 3. Invalid token characters in Access-Control-Request-Headers are omitted.
+        for bad_hdr in ("X-Bad Header", "X-Foo;bar", "X-Foo:bar"):
+            bad_status, bad_headers, _ = _loopback_request(
+                served_url,
+                method="OPTIONS",
+                headers={"Access-Control-Request-Headers": bad_hdr},
+            )
+            assert bad_status == 204
+            assert "content-length" not in bad_headers
+            assert "access-control-allow-headers" not in bad_headers
+
+        # 4. CRLF injection payloads are rejected by _sanitize_request_headers and
+        #    never reflected on the wire by _Handler.do_OPTIONS().
+        assert _sources._sanitize_request_headers(["X-Ok\r\nX-Injected: 1"]) is None
+        assert _sources._sanitize_request_headers(["X-Ok\nX-Injected: 1"]) is None
+        assert (
+            _sources._sanitize_request_headers(["X-A", "X-B, X-C"]) == "X-A, X-B, X-C"
+        )
+
+        out = io.BytesIO()
+        handler = _sources._Handler.__new__(_sources._Handler)
+        handler.rfile = io.BytesIO(b"")
+        handler.wfile = out
+        handler.client_address = ("127.0.0.1", 0)
+        handler.server = None
+        handler.close_connection = True
+        handler.request_version = "HTTP/1.1"
+        handler.command = "OPTIONS"
+        handler.path = urlparse(served_url).path
+        handler.requestline = f"OPTIONS {handler.path} HTTP/1.1"
+        handler.headers = http.client.HTTPMessage()
+        handler.headers["Access-Control-Request-Headers"] = "X-Safe\r\nX-Injected: 1"
+        handler.do_OPTIONS()
+        raw_resp = out.getvalue()
+        assert raw_resp.startswith(b"HTTP/1.1 204 No Content\r\n")
+        assert b"Content-Length" not in raw_resp
+        assert b"Access-Control-Allow-Headers" not in raw_resp
+        assert b"X-Injected" not in raw_resp
+    finally:
+        _sources.release_url(served_url)
+
+    # 5. _normalize_buffer and _send_bytes handle non-C-contiguous memoryviews
+    #    (strided slice and Fortran-ordered array), raw ND arrays, and empty arrays
+    #    with exact byte Content-Length.
+    arr = np.arange(12, dtype=np.float32).reshape(3, 4)
+    strided_mv = memoryview(arr[:, ::2])
+    assert not strided_mv.c_contiguous
+    fortran_mv = memoryview(np.asfortranarray(arr))
+    assert not fortran_mv.c_contiguous
+    empty_arr = np.empty((0, 3), dtype=np.float32)
+
+    cases = {
+        "strided": (strided_mv, np.ascontiguousarray(arr[:, ::2]).tobytes()),
+        "fortran": (fortran_mv, arr.tobytes(order="C")),
+        "ndarray": (arr, arr.tobytes(order="C")),
+        "empty": (empty_arr, b""),
+    }
+    for payload, expected_bytes in cases.values():
+        normalized = _sources._normalize_buffer(payload)
+        assert len(normalized) == len(expected_bytes)
+        assert bytes(normalized) == expected_bytes
+
+        wire = io.BytesIO()
+        direct = _sources._Handler.__new__(_sources._Handler)
+        direct.wfile = wire
+        direct.connection = object()
+        direct.close_connection = True
+        direct._send_bytes(200, payload)
+        head, _, body = wire.getvalue().partition(b"\r\n\r\n")
+        assert f"Content-Length: {len(expected_bytes)}\r\n".encode("latin-1") in head
+        assert body == expected_bytes
+
+    class BufferStream:
+        def read(self, frame_part: str):
+            return cases[frame_part][0]
+
+    stream_owner = BufferStream()
+    frames_url = _sources.serve_frames(stream_owner.read)
+    try:
+        for key, (_, expected_bytes) in cases.items():
+            status, headers, body = _loopback_request(f"{frames_url}/{key}")
+            assert status == 200
+            assert headers.get("x-anymol-frame") == "1"
+            assert int(headers["content-length"]) == len(expected_bytes)
+            assert body == expected_bytes
+    finally:
+        _sources.release_url(frames_url)
+
+
+def test_array_frames_close_toctou_snapshot_and_atom_slice_validation():
+    import threading
+
+    np = pytest.importorskip("numpy")
+    from anymol._trajectory import ArrayFrames
+
+    xyz = np.arange(3 * 6 * 3, dtype=np.float32).reshape(3, 6, 3)
+
+    # 1. Deterministic TOCTOU snapshot check: close() firing after xyz snapshot still
+    #    completes cleanly, and subsequent isolated reads return None without RuntimeError.
+    for method_name, expected in (
+        ("read_isolated_positions", xyz[1]),
+        ("read_isolated_planar_positions", xyz[1].T),
+    ):
+        frames = ArrayFrames(xyz)
+        orig_raw = frames._raw_frame_from
+
+        def close_during_read(arr, frame, _orig=orig_raw, _f=frames):
+            _f.close()
+            return _orig(arr, frame)
+
+        frames._raw_frame_from = close_during_read  # type: ignore[method-assign]
+        in_flight = getattr(frames, method_name)(1)
+        assert in_flight is not None
+        np.testing.assert_array_equal(in_flight, expected)
+        assert getattr(frames, method_name)(1) is None
+        with pytest.raises(RuntimeError, match="closed"):
+            frames.read_positions(1)
+        with pytest.raises(RuntimeError, match="closed"):
+            frames.read_planar_positions(1)
+        with pytest.raises(RuntimeError, match="closed"):
+            frames.read_frames(range(1))
+
+    # 2. Concurrent close() vs isolated reads never raises RuntimeError.
+    errors: list[BaseException] = []
+    for _ in range(20):
+        frames = ArrayFrames(xyz, scale=10.0)
+        started = threading.Event()
+
+        def reader(_f=frames, _started=started):
+            _started.set()
+            try:
+                while True:
+                    pos = _f.read_isolated_positions(0)
+                    planar = _f.read_isolated_planar_positions(0)
+                    if pos is None or planar is None:
+                        break
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        thread = threading.Thread(target=reader)
+        thread.start()
+        started.wait()
+        frames.close()
+        thread.join()
+    assert errors == []
+
+    # 3. Invalid atom_slice values (negative step, negative start, OOB stop, length
+    #    mismatch, bool bounds) safely fall back to atom_indices.
+    rev_indices = np.array([4, 2, 0], dtype=np.intp)
+    for bad_slice in (
+        slice(4, None, -2),
+        slice(4, -1, -2),
+        slice(-3, 6, 1),
+        slice(0, 99, 1),
+        slice(0, 2, 1),
+        slice(False, 3, True),
+    ):
+        frames = ArrayFrames(
+            xyz, atom_indices=rev_indices, atom_slice=bad_slice, scale=2.0
+        )
+        assert frames._atom_slice is None
+        np.testing.assert_array_equal(
+            frames.read_positions(1), xyz[1, rev_indices] * 2.0
+        )
+        np.testing.assert_array_equal(
+            frames.read_planar_positions(1), (xyz[1, rev_indices] * 2.0).T
+        )
+        iso = frames.read_isolated_positions(1)
+        iso_planar = frames.read_isolated_planar_positions(1)
+        assert iso is not None and iso_planar is not None
+        np.testing.assert_array_equal(iso, xyz[1, rev_indices] * 2.0)
+        np.testing.assert_array_equal(iso_planar, (xyz[1, rev_indices] * 2.0).T)
+        np.testing.assert_array_equal(
+            frames.read_frames(range(3)), xyz[:, rev_indices, :] * 2.0
+        )
+        frames.close()
+
+    # Valid positive-stride atom_slice is preserved and produces identical values.
+    strided_indices = np.array([1, 3, 5], dtype=np.intp)
+    valid_frames = ArrayFrames(
+        xyz, atom_indices=strided_indices, atom_slice=slice(1, 6, 2), scale=10.0
+    )
+    assert valid_frames._atom_slice == slice(1, 6, 2)
+    np.testing.assert_array_equal(
+        valid_frames.read_isolated_planar_positions(2),
+        (xyz[2, strided_indices] * 10.0).T,
+    )
+    valid_frames.close()
+
+
+def test_scene_rejects_masked_array_selections():
+    np = pytest.importorskip("numpy")
+    view = MolView()
+    masked_partial = np.ma.array([0, 1], mask=[False, True], dtype=np.intp)
+    masked_negative = np.ma.array([0, -5], mask=[False, True], dtype=np.intp)
+    masked_all = np.ma.array([0, 1], mask=[True, True], dtype=np.intp)
+
+    for bad_sel in (
+        {"atom_index": masked_partial},
+        {"atom_index": masked_negative},
+        {"atom_index": masked_all},
+        masked_partial,
+        {"resid": masked_partial},
+        {"resid": masked_all},
+    ):
+        with pytest.raises(TypeError):
+            view.focus(bad_sel)
+    view.close()

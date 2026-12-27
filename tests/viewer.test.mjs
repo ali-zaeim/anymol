@@ -8,7 +8,13 @@ const {
     bindModelViewer,
     getStructureSource,
     getTrajectorySource,
+    loadSource,
     CoordinateFrames,
+    packTopology,
+    TOPOLOGY_FORMAT,
+    PluginContext,
+    DefaultPluginSpec,
+    StateTransforms,
     serializeCameraSnapshot,
     toMolstarCameraSnapshot,
     diffViewportSettings,
@@ -16,8 +22,12 @@ const {
     DefaultCanvas3DParams,
 } = await compileMolstar(`
     export { bindModelViewer } from './molstar.ts';
-    export { getStructureSource, getTrajectorySource } from './viewer/sources.ts';
+    export { getStructureSource, getTrajectorySource, loadSource } from './viewer/sources.ts';
     export { CoordinateFrames } from './playback/trajectory.ts';
+    export { packTopology, TOPOLOGY_FORMAT } from './codec.ts';
+    export { PluginContext } from 'molstar/lib/mol-plugin/context';
+    export { DefaultPluginSpec } from 'molstar/lib/mol-plugin/spec';
+    export { StateTransforms } from 'molstar/lib/mol-plugin-state/transforms';
     export {
         serializeCameraSnapshot,
         toMolstarCameraSnapshot,
@@ -520,4 +530,287 @@ test('camera serialization, viewport diff/merge, and viewer sync work cleanly wi
     assert.equal(canvasProps.renderer.exposure, 1, 'viewport reset restores baseline exposure');
     assert.equal(canvasProps.postprocessing.outline.name, 'off', 'viewport reset restores baseline outline');
     assert.deepEqual(f.model.get('_viewport_state'), {});
+});
+
+const THREE_ATOM_PDB = [
+    'ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00  0.00           N',
+    'ATOM      2  CA  ALA A   1       1.450   0.000   0.000  1.00  0.00           C',
+    'ATOM      3  C   ALA A   1       2.000   1.350   0.000  1.00  0.00           C',
+    'END', '',
+].join('\n');
+
+const THREE_ATOM_PSF = [
+    'PSF',
+    '       1 !NTITLE',
+    ' REMARKS minimal 3-atom test psf',
+    '       3 !NATOM',
+    '       1 A    1    ALA  N    NH1   -0.470000       14.0070           0',
+    '       2 A    1    ALA  CA   CT1    0.070000       12.0110           0',
+    '       3 A    1    ALA  C    C      0.510000       12.0110           0',
+    '       2 !NBOND: bonds',
+    '       1       2       2       3',
+    '',
+].join('\n');
+
+function buildDcd(coordsAngstrom) {
+    const n = coordsAngstrom.length;
+    const bytes = new Uint8Array(196 + 3 * (8 + n * 4));
+    const dv = new DataView(bytes.buffer);
+    dv.setInt32(0, 84, true);
+    bytes.set([0x43, 0x4f, 0x52, 0x44], 4); // 'CORD'
+    dv.setInt32(8, 1, true); // NSET = 1
+    dv.setInt32(16, 1, true); // NSAVC = 1
+    dv.setFloat32(44, 1.0, true); // DELTA
+    dv.setInt32(88, 84, true);
+    // Title block (84 bytes: 4-byte count + 80-byte title).
+    dv.setInt32(92, 84, true);
+    dv.setInt32(96, 1, true);
+    dv.setInt32(180, 84, true);
+    // Natom block.
+    dv.setInt32(184, 4, true);
+    dv.setInt32(188, n, true);
+    dv.setInt32(192, 4, true);
+    let pos = 196;
+    for (let axis = 0; axis < 3; axis++) {
+        dv.setInt32(pos, n * 4, true);
+        pos += 4;
+        for (let i = 0; i < n; i++) {
+            dv.setFloat32(pos, coordsAngstrom[i][axis], true);
+            pos += 4;
+        }
+        dv.setInt32(pos, n * 4, true);
+        pos += 4;
+    }
+    return bytes;
+}
+
+function buildTrr(coordsNm) {
+    const n = coordsNm.length;
+    const bytes = new Uint8Array(108 + n * 12);
+    const dv = new DataView(bytes.buffer);
+    dv.setInt32(0, 1993, false); // magic
+    dv.setInt32(4, 13, false);
+    dv.setInt32(8, 0, false); // versionSize
+    dv.setInt32(20, 36, false); // boxSize = 9 * 4 => float32
+    dv.setInt32(40, n * 12, false); // coordSize
+    dv.setInt32(52, n, false); // natoms
+    dv.setFloat32(72, 2.0, false);
+    dv.setFloat32(88, 2.0, false);
+    dv.setFloat32(104, 2.0, false);
+    let pos = 108;
+    for (let i = 0; i < n; i++) {
+        dv.setFloat32(pos, coordsNm[i][0], false);
+        dv.setFloat32(pos + 4, coordsNm[i][1], false);
+        dv.setFloat32(pos + 8, coordsNm[i][2], false);
+        pos += 12;
+    }
+    return bytes;
+}
+
+function buildXtc(coordsNm) {
+    const n = coordsNm.length;
+    const bytes = new Uint8Array(56 + n * 12);
+    const dv = new DataView(bytes.buffer);
+    dv.setInt32(0, 1995, false); // magic
+    dv.setInt32(4, n, false); // natoms <= 9 => uncompressed
+    dv.setFloat32(16, 2.0, false);
+    dv.setFloat32(32, 2.0, false);
+    dv.setFloat32(48, 2.0, false);
+    dv.setInt32(52, n, false); // lsize
+    let pos = 56;
+    for (let i = 0; i < n; i++) {
+        dv.setFloat32(pos, coordsNm[i][0], false);
+        dv.setFloat32(pos + 4, coordsNm[i][1], false);
+        dv.setFloat32(pos + 8, coordsNm[i][2], false);
+        pos += 12;
+    }
+    return bytes;
+}
+
+function slicedViewWithOffset(bytes, offset = 16, tail = 12) {
+    const padded = new Uint8Array(offset + bytes.byteLength + tail);
+    padded.fill(0xff);
+    padded.set(bytes, offset);
+    const view = padded.subarray(offset, offset + bytes.byteLength);
+    assert.equal(view.byteOffset, offset);
+    assert.ok(view.byteLength < view.buffer.byteLength);
+    return view;
+}
+
+function assertCoordsNear(model, expectedAngstrom, label) {
+    const { x, y, z } = model.atomicConformation;
+    assert.equal(x.length, expectedAngstrom.length, `${label}: atom count`);
+    for (let i = 0; i < expectedAngstrom.length; i++) {
+        assert.ok(Number.isFinite(x[i]) && Number.isFinite(y[i]) && Number.isFinite(z[i]), `${label}: finite atom ${i}`);
+        assert.ok(Math.abs(x[i] - expectedAngstrom[i][0]) < 1e-4, `${label}: x[${i}]`);
+        assert.ok(Math.abs(y[i] - expectedAngstrom[i][1]) < 1e-4, `${label}: y[${i}]`);
+        assert.ok(Math.abs(z[i] - expectedAngstrom[i][2]) < 1e-4, `${label}: z[${i}]`);
+    }
+}
+
+test('ownBinaryData slices non-zero byteOffset views for DCD, TRR, XTC and preserves TRR buffer across reuse', async t => {
+    const coordsAngstrom = [
+        [1.25, 2.5, 3.75],
+        [4.5, 5.25, 6.0],
+        [7.75, 8.5, 9.25],
+    ];
+    const coordsNm = coordsAngstrom.map(([x, y, z]) => [x / 10, y / 10, z / 10]);
+
+    // 1. Loading DCD, TRR, and XTC from non-zero byteOffset sliced views succeeds without error or NaN corruption.
+    for (const [format, raw] of [
+        ['dcd', buildDcd(coordsAngstrom)],
+        ['trr', buildTrr(coordsNm)],
+        ['xtc', buildXtc(coordsNm)],
+    ]) {
+        const plugin = new PluginContext(DefaultPluginSpec());
+        await plugin.init();
+        t.after(() => plugin.dispose());
+        const sliced = slicedViewWithOffset(raw, 16, 12);
+        const modelSel = await loadSource(plugin, {
+            kind: 'native',
+            model: { data: THREE_ATOM_PDB, format: 'pdb', binary: false },
+            coordinates: { data: sliced, format, binary: true },
+        });
+        assert.ok(modelSel?.isOk, `${format} with non-zero byteOffset loaded cleanly`);
+        const loadedModel = plugin.managers.structure.hierarchy.current.structures[0].cell.obj.data.models[0];
+        assertCoordsNear(loadedModel, coordsAngstrom, `${format} non-zero byteOffset`);
+    }
+
+    // 2. Reusing the exact same full-buffer TRR Uint8Array twice neither mutates the buffer nor corrupts coordinates.
+    const trrBytes = buildTrr(coordsNm);
+    assert.equal(trrBytes.byteOffset, 0);
+    assert.equal(trrBytes.byteLength, trrBytes.buffer.byteLength);
+    const snapshot = trrBytes.slice();
+
+    for (let pass = 1; pass <= 2; pass++) {
+        const plugin = new PluginContext(DefaultPluginSpec());
+        await plugin.init();
+        t.after(() => plugin.dispose());
+        const modelSel = await loadSource(plugin, {
+            kind: 'native',
+            model: { data: THREE_ATOM_PDB, format: 'pdb', binary: false },
+            coordinates: { data: trrBytes, format: 'trr', binary: true },
+        });
+        assert.ok(modelSel?.isOk, `TRR reuse pass ${pass} loaded cleanly`);
+        const loadedModel = plugin.managers.structure.hierarchy.current.structures[0].cell.obj.data.models[0];
+        assertCoordsNear(loadedModel, coordsAngstrom, `TRR reuse pass ${pass}`);
+        assert.deepEqual(trrBytes, snapshot, `TRR source buffer must remain unmutated after pass ${pass}`);
+    }
+});
+
+test('loadTrajectory handles uppercase topology and coordinate format names via case-insensitive fallback', async t => {
+    const coordsAngstrom = [
+        [1.0, 2.0, 3.0],
+        [2.5, 2.0, 3.0],
+        [3.1, 3.4, 3.0],
+    ];
+    const coordsNm = coordsAngstrom.map(([x, y, z]) => [x / 10, y / 10, z / 10]);
+
+    for (const [modelData, modelFmt, coordData, coordFmt] of [
+        [THREE_ATOM_PSF, 'PSF', buildXtc(coordsNm), 'XTC'],
+        [THREE_ATOM_PSF, 'PSF', buildTrr(coordsNm), 'TRR'],
+        [THREE_ATOM_PDB, 'pdb', buildDcd(coordsAngstrom), 'DCD'],
+    ]) {
+        const plugin = new PluginContext(DefaultPluginSpec());
+        await plugin.init();
+        t.after(() => plugin.dispose());
+        const modelSel = await loadSource(plugin, {
+            kind: 'native',
+            model: { data: modelData, format: modelFmt, binary: false },
+            coordinates: { data: coordData, format: coordFmt, binary: true },
+        });
+        assert.ok(modelSel?.isOk, `${modelFmt}+${coordFmt} loaded via case-insensitive lookup`);
+        const loadedModel = plugin.managers.structure.hierarchy.current.structures[0].cell.obj.data.models[0];
+        assertCoordsNear(loadedModel, coordsAngstrom, `${modelFmt}+${coordFmt}`);
+    }
+});
+
+test('invalid initial representation selection script on coordinate trajectory preserves Mol* default preset visuals', async t => {
+    const amtpBytes = packTopology({
+        atomCount: 8,
+        atomNames: ['N', 'CA', 'C', 'O', 'N', 'CA', 'C', 'O'],
+        compIds: ['ALA', 'ALA', 'ALA', 'ALA', 'GLY', 'GLY', 'GLY', 'GLY'],
+        elements: ['N', 'C', 'C', 'O', 'N', 'C', 'C', 'O'],
+        chainIds: Array(8).fill('A'),
+        seqIds: new Int32Array([1, 1, 1, 1, 2, 2, 2, 2]),
+        residueIndices: new Uint32Array([0, 0, 0, 0, 1, 1, 1, 1]),
+    });
+    const coords = new Float32Array([
+        0, 1.45, 2.0, 1.3, 3.35, 4.0, 5.45, 6.1,
+        0, 0, 1.35, 2.35, 1.35, 2.7, 2.7, 1.65,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    const coordSource = {
+        kind: 'coordinates',
+        model: { data: amtpBytes, format: TOPOLOGY_FORMAT, binary: true },
+        frame_count: 1,
+        atom_count: 8,
+        frames_data: new Uint8Array(coords.buffer),
+        frames_url: null,
+    };
+
+    let realPlugin = null;
+    const model = modelFixture({
+        _width: '100%',
+        _height: 'auto',
+        _source: coordSource,
+        _show_panels: false,
+        _controls: true,
+        _background: null,
+        _native_frame_count: 0,
+        _file_request: false,
+        frame: 0,
+        displayed_frame: -1,
+        playing: false,
+        _playback_loop: false,
+        _playback_interval_ms: 1000 / 30,
+        _representations: {
+            revision: 1,
+            keep_defaults: false,
+            items: [{
+                type: 'cartoon',
+                selection: [{ vmd: 'name and' }],
+                color: null,
+                color_theme: null,
+                opacity: null,
+                params: {},
+            }],
+        },
+        _colors: { revision: 0, items: [], non_selected_color: null },
+        _tooltips: { revision: 0, items: [] },
+        _measurements: { revision: 0, items: [] },
+        _interactions: { revision: 0, items: [] },
+        _focus: { revision: 0, seq: 0, selections: 'all' },
+        _camera: { revision: 0, seq: 0, snapshot: {}, duration_ms: 0 },
+        _viewport: { revision: 0, settings: {} },
+        _viewport_state: {},
+        camera: {},
+        viewer_error: {},
+        _revision: 1,
+        _shown: {},
+    });
+    const bound = bindModelViewer(model, {
+        controls: { update() {}, dispose() {} },
+        createPlugin: async () => {
+            const p = new PluginContext(DefaultPluginSpec());
+            await p.init();
+            realPlugin = p;
+            return p;
+        },
+    });
+    t.after(() => bound.dispose());
+
+    await bound.start();
+    await bound.viewer.idle();
+
+    assert.ok(realPlugin, 'real PluginContext created');
+    const visuals = [...realPlugin.state.data.cells.values()].filter(
+        cell => cell.transform.transformer === StateTransforms.Representation.StructureRepresentation3D,
+    );
+    assert.ok(visuals.length > 0, 'Mol* default preset visuals must be preserved instead of a blank canvas');
+    assert.equal(model.get('_shown').status, 'ready');
+    assert.match(
+        model.get('_shown').selection_error,
+        /set_representations: Mol\* cannot translate the vmd selection "name and"/,
+    );
 });

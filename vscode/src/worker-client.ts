@@ -10,6 +10,7 @@ import type { WorkerMessage, WorkerRequest } from './streamer-worker.ts';
 interface PendingCall {
     resolve: (msg: WorkerMessage) => void;
     reject: (err: Error) => void;
+    cleanup?: () => void;
 }
 
 interface StreamListener {
@@ -101,6 +102,7 @@ export class StreamerWorkerPool {
         const entry = this.pending.get(msg.reqId);
         if (!entry) return;
         this.pending.delete(msg.reqId);
+        entry.cleanup?.();
         if (msg.type === 'error') {
             const err = msg.rangeError ? new RangeError(msg.message) : new Error(msg.message);
             entry.reject(err);
@@ -116,18 +118,43 @@ export class StreamerWorkerPool {
         this.pending.clear();
         this.listeners.clear();
         for (const listener of activeListeners) listener.settleIndexing();
-        for (const call of calls) call.reject(error);
+        for (const call of calls) {
+            call.cleanup?.();
+            call.reject(error);
+        }
     }
 
-    private call(worker: Worker, build: (reqId: number) => WorkerRequest): Promise<WorkerMessage> {
+    private call(
+        worker: Worker,
+        build: (reqId: number) => WorkerRequest,
+        signal?: AbortSignal,
+    ): Promise<WorkerMessage> {
+        if (signal?.aborted) {
+            return Promise.reject(new Error('Trajectory frame read aborted.'));
+        }
         const reqId = this.nextReqId++;
         const payload = build(reqId);
         return new Promise<WorkerMessage>((resolvePromise, rejectPromise) => {
-            this.pending.set(reqId, { resolve: resolvePromise, reject: rejectPromise });
+            let cleanup: (() => void) | undefined;
+            if (signal) {
+                const onAbort = () => {
+                    if (!this.pending.delete(reqId)) return;
+                    try {
+                        worker.postMessage({ type: 'cancel', reqId } satisfies WorkerRequest);
+                    } catch {
+                        // Worker may already have exited.
+                    }
+                    rejectPromise(new Error('Trajectory frame read aborted.'));
+                };
+                signal.addEventListener('abort', onAbort, { once: true });
+                cleanup = () => signal.removeEventListener('abort', onAbort);
+            }
+            this.pending.set(reqId, { resolve: resolvePromise, reject: rejectPromise, cleanup });
             try {
                 worker.postMessage(payload);
             } catch (err) {
                 this.pending.delete(reqId);
+                cleanup?.();
                 rejectPromise(err instanceof Error ? err : new Error(String(err)));
             }
         });
@@ -138,6 +165,9 @@ export class StreamerWorkerPool {
         format: string,
         options: StreamerOptions = {},
     ): Promise<TrajectoryStreamer | null> {
+        if (this.disposed) {
+            throw new Error('Trajectory worker disposed.');
+        }
         const worker = this.ensureWorker();
         if (!worker) {
             if (this.fallbackOpen) {
@@ -196,17 +226,26 @@ export class StreamerWorkerPool {
         }
 
         let closed = false;
-        const readWorkerFrame = async (frameIndex: number, compact: boolean): Promise<EncodedFrame> => {
+        const readWorkerFrame = async (
+            frameIndex: number,
+            compact: boolean,
+            signal?: AbortSignal,
+        ): Promise<EncodedFrame> => {
+            if (signal?.aborted) throw new Error('Trajectory frame read aborted.');
             if (closed) throw new Error('Trajectory stream is closed.');
             const activeWorker = this.worker;
             if (!activeWorker) throw new Error('Trajectory stream worker is unavailable.');
-            const reply = await this.call(activeWorker, reqId => ({
-                type: 'read-frame',
-                reqId,
-                streamId,
-                frameIndex,
-                compact,
-            }));
+            const reply = await this.call(
+                activeWorker,
+                reqId => ({
+                    type: 'read-frame',
+                    reqId,
+                    streamId,
+                    frameIndex,
+                    compact,
+                }),
+                signal,
+            );
             if (reply.type !== 'frame') throw new Error('Unexpected worker frame reply.');
             if (reply.encoding === 'uint16') {
                 const data = new Uint16Array(reply.buffer);
@@ -240,8 +279,8 @@ export class StreamerWorkerPool {
                     encoded.data,
                 );
             },
-            async readCompactFrame(frameIndex: number): Promise<EncodedFrame> {
-                return readWorkerFrame(frameIndex, true);
+            async readCompactFrame(frameIndex: number, signal?: AbortSignal): Promise<EncodedFrame> {
+                return readWorkerFrame(frameIndex, true, signal);
             },
             close: async (): Promise<void> => {
                 if (closed) return;

@@ -16,6 +16,8 @@ if TYPE_CHECKING:
 
 _LINKABLE_TRACE_TYPES = {"scatter", "scattergl"}
 _DEFAULT_HEIGHT = 450
+_UNSET = object()
+_SCALAR_DTYPE_KINDS = frozenset(("b", "i", "u", "f", "c", "m", "M", "S", "U", "T"))
 
 
 def _pixels(length: str) -> float | None:
@@ -35,6 +37,10 @@ def _pixels(length: str) -> float | None:
 def _is_1d_values(values: Any) -> bool:
     if getattr(values, "ndim", 1) != 1:
         return False
+    if getattr(values, "ndim", None) == 1:
+        dtype = getattr(values, "dtype", None)
+        if dtype is not None and getattr(dtype, "kind", None) in _SCALAR_DTYPE_KINDS:
+            return True
     return not any(
         isinstance(item, (Sequence, Mapping, set))
         and not isinstance(item, (str, bytes, bytearray))
@@ -255,6 +261,10 @@ class LinkedView:
         self._pending_focus: Optional[tuple[int, Any]] = None
         self._pause_seek: Optional[tuple[int, int]] = None
         self._overlays: dict[int, Any] = {}
+        self._overlay_indices: list[int] = []
+        self._trace_xy: dict[int, tuple[Any, Any]] = {}
+        self._last_marker_source_frame: Any = _UNSET
+        self._last_marker_points: Optional[tuple[tuple[int, ...], ...]] = None
         self._points_by_frame: dict[int, dict[int, list[int]]] = {}
         self._observers: tuple[tuple[Any, Any], ...] = ()
         self._saved_height = viewer._height
@@ -335,11 +345,21 @@ class LinkedView:
                 ),
             )
         )
-        overlay = self.figure.data[-1]
+        overlay_index = len(self.figure.data) - 1
+        overlay = self.figure.data[overlay_index]
         self._overlays[index] = overlay
+        self._overlay_indices.append(overlay_index)
+        self._trace_xy[index] = (trace.x, trace.y)
         trace.on_change(
             lambda _trace, visible: setattr(overlay, "visible", visible), "visible"
         )
+
+        def on_xy_change(_trace: Any, x: Any, y: Any) -> None:
+            self._trace_xy[index] = (x, y)
+            self._last_marker_source_frame = _UNSET
+            self._last_marker_points = None
+
+        trace.on_change(on_xy_change, "x", "y")
         by_frame: dict[int, list[int]] = {}
         for point, frame in enumerate(frame_ids):
             by_frame.setdefault(frame, []).append(point)
@@ -412,16 +432,32 @@ class LinkedView:
 
     def _update_markers(self, local_frame: int) -> None:
         source_frame = self._source_frame_for(local_frame)
-        with self.figure.batch_update():
-            for index, overlay in self._overlays.items():
-                points = (
-                    self._points_by_frame[index].get(source_frame, ())
-                    if source_frame is not None
-                    else ()
-                )
-                trace = self.figure.data[index]
-                overlay.x = [trace.x[point] for point in points]
-                overlay.y = [trace.y[point] for point in points]
+        if source_frame == self._last_marker_source_frame:
+            return
+        if not self._overlays:
+            self._last_marker_source_frame = source_frame
+            return
+        points_per_trace = tuple(
+            tuple(self._points_by_frame[index].get(source_frame, ()))
+            if source_frame is not None
+            else ()
+            for index in self._overlays
+        )
+        self._last_marker_source_frame = source_frame
+        if points_per_trace == self._last_marker_points:
+            return
+        self._last_marker_points = points_per_trace
+        xs = []
+        ys = []
+        for index, points in zip(self._overlays, points_per_trace):
+            if points:
+                trace_x, trace_y = self._trace_xy[index]
+                xs.append([trace_x[point] for point in points])
+                ys.append([trace_y[point] for point in points])
+            else:
+                xs.append([])
+                ys.append([])
+        self.figure.plotly_restyle({"x": xs, "y": ys}, self._overlay_indices)
 
     def __repr__(self) -> str:
         viewer_line = repr(self.viewer).splitlines()[0]
@@ -517,6 +553,10 @@ class LinkedView:
         self._closed = True
         self._pending_focus = None
         self._pause_seek = None
+        self._last_marker_source_frame = _UNSET
+        self._last_marker_points = None
+        self._overlay_indices.clear()
+        self._trace_xy.clear()
         if getattr(self.viewer, "_active_linked_view", None) is self:
             self.viewer._active_linked_view = None
         for handler, names in self._observers:

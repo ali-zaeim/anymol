@@ -5,14 +5,14 @@ import { compileMolstar, installDomStub } from './helpers.mjs';
 installDomStub();
 
 const {
-    RepresentationController, PluginContext, DefaultPluginSpec, StateTransforms,
+    RepresentationController, PluginContext, DefaultPluginSpec, StateTransforms, StateObject,
     selectionExpression, Script, Structure, StructureSelection, StructureElement, SelectionScriptError,
-    applyColoring, clearColoring, addMeasurement, NoncovalentContacts, applyInteractions,
+    applyColoring, clearColoring, addMeasurement, clearMeasurements, NoncovalentContacts, applyInteractions,
     InteractionsProvider, InteractionType, InteractionFlag, Scene, defaultSceneSnapshot,
     nothingApplied,
 } = await compileMolstar(`
     export { applyColoring, clearColoring } from './scene/coloring.ts';
-    export { addMeasurement } from './scene/measurements.ts';
+    export { addMeasurement, clearMeasurements } from './scene/measurements.ts';
     export { Scene, defaultSceneSnapshot, nothingApplied } from './scene/scene.ts';
     export { NoncovalentContacts, applyInteractions } from './scene/noncovalent.ts';
     export * from './scene/representations.ts';
@@ -22,6 +22,7 @@ const {
     export { PluginContext } from 'molstar/lib/mol-plugin/context';
     export { DefaultPluginSpec } from 'molstar/lib/mol-plugin/spec';
     export { StateTransforms } from 'molstar/lib/mol-plugin-state/transforms';
+    export { StateObject } from 'molstar/lib/mol-state';
     export { Script } from 'molstar/lib/mol-script/script';
     export { Structure, StructureSelection, StructureElement } from 'molstar/lib/mol-model/structure';
 `);
@@ -562,4 +563,235 @@ test('NoncovalentContacts handles empty kinds, dynamic empties without Structure
         return count;
     });
     assert.deepEqual(activePerUnit.sort(), [0, 1]);
+});
+
+test('microheterogeneity { resname } selection matches alternate comp_ids without leaking', async t => {
+    // PDB with PRO (altLoc A) and SER (altLoc B) occupying the same residue slot A:22.
+    const microHetPdb = [
+        'ATOM      1  N   ALA A  21       0.000   0.000   0.000  1.00  0.00           N',
+        'ATOM      2  CA  ALA A  21       1.450   0.000   0.000  1.00  0.00           C',
+        'ATOM      3  C   ALA A  21       2.000   1.350   0.000  1.00  0.00           C',
+        'ATOM      4  O   ALA A  21       1.300   2.350   0.000  1.00  0.00           O',
+        'ATOM      5  N  APRO A  22       3.350   1.350   0.000  0.50  0.00           N',
+        'ATOM      6  CA APRO A  22       4.000   2.700   0.000  0.50  0.00           C',
+        'ATOM      7  C  APRO A  22       5.450   2.700   0.000  0.50  0.00           C',
+        'ATOM      8  O  APRO A  22       6.100   1.650   0.000  0.50  0.00           O',
+        'ATOM      9  CB APRO A  22       3.400   3.600   1.100  0.50  0.00           C',
+        'ATOM     10  N  BSER A  22       3.350   1.350   0.050  0.50  0.00           N',
+        'ATOM     11  CA BSER A  22       4.000   2.700   0.050  0.50  0.00           C',
+        'ATOM     12  C  BSER A  22       5.450   2.700   0.050  0.50  0.00           C',
+        'ATOM     13  O  BSER A  22       6.100   1.650   0.050  0.50  0.00           O',
+        'ATOM     14  CB BSER A  22       3.400   3.600  -1.100  0.50  0.00           C',
+        'ATOM     15  OG BSER A  22       2.000   3.600  -1.100  0.50  0.00           O',
+        'ATOM     16  N   GLY A  23       6.000   3.900   0.000  1.00  0.00           N',
+        'ATOM     17  CA  GLY A  23       7.450   3.900   0.000  1.00  0.00           C',
+        'ATOM     18  C   GLY A  23       8.000   5.250   0.000  1.00  0.00           C',
+        'ATOM     19  O   GLY A  23       7.300   6.250   0.000  1.00  0.00           O',
+        'END', '',
+    ].join('\n');
+
+    const microHetCif = [
+        'data_microhet',
+        'loop_',
+        '_atom_site.group_PDB',
+        '_atom_site.id',
+        '_atom_site.type_symbol',
+        '_atom_site.label_atom_id',
+        '_atom_site.label_alt_id',
+        '_atom_site.label_comp_id',
+        '_atom_site.label_asym_id',
+        '_atom_site.label_entity_id',
+        '_atom_site.label_seq_id',
+        '_atom_site.Cartn_x',
+        '_atom_site.Cartn_y',
+        '_atom_site.Cartn_z',
+        '_atom_site.occupancy',
+        '_atom_site.B_iso_or_equiv',
+        '_atom_site.auth_seq_id',
+        '_atom_site.auth_comp_id',
+        '_atom_site.auth_asym_id',
+        '_atom_site.auth_atom_id',
+        '_atom_site.pdbx_PDB_model_num',
+        'ATOM 1  N N  . ALA A 1 1 0.00 0.00 0.00 1.0 0.0 21 ALA A N  1',
+        'ATOM 2  C CA . ALA A 1 1 1.45 0.00 0.00 1.0 0.0 21 ALA A CA 1',
+        'ATOM 3  N N  A PRO A 1 2 3.35 1.35 0.00 0.5 0.0 22 PRO A N  1',
+        'ATOM 4  C CA A PRO A 1 2 4.00 2.70 0.00 0.5 0.0 22 PRO A CA 1',
+        'ATOM 5  C CB A PRO A 1 2 3.40 3.60 1.10 0.5 0.0 22 PRO A CB 1',
+        'ATOM 6  N N  B SER A 1 2 3.35 1.35 0.05 0.5 0.0 22 SER A N  1',
+        'ATOM 7  C CA B SER A 1 2 4.00 2.70 0.05 0.5 0.0 22 SER A CA 1',
+        'ATOM 8  C CB B SER A 1 2 3.40 3.60 -1.1 0.5 0.0 22 SER A CB 1',
+        'ATOM 9  O OG B SER A 1 2 2.00 3.60 -1.1 0.5 0.0 22 SER A OG 1',
+        '',
+    ].join('\n');
+
+    const selectedCompIds = (structData, selection) => {
+        const sel = Script.getStructureSelection(selectionExpression(selection), structData);
+        const sub = StructureSelection.unionStructure(sel);
+        const comps = [];
+        for (const unit of sub.units) {
+            const col = unit.model.atomicHierarchy.atoms.label_comp_id;
+            for (let i = 0; i < unit.elements.length; i++) comps.push(col.value(unit.elements[i]));
+        }
+        return comps;
+    };
+
+    for (const [format, text, expectedResCount, proCount, serCount] of [
+        ['pdb', microHetPdb, 3, 5, 6],
+        ['mmcif', microHetCif, 2, 3, 4],
+    ]) {
+        const plugin = new PluginContext(DefaultPluginSpec());
+        await plugin.init();
+        t.after(() => plugin.dispose());
+        const data = await plugin.builders.data.rawData({ data: text });
+        const traj = await plugin.builders.structure.parseTrajectory(data, format);
+        const model = await plugin.builders.structure.createModel(traj);
+        const structure = await plugin.builders.structure.createStructure(model);
+        const sData = structure.obj.data;
+        assert.equal(sData.models[0].atomicHierarchy.residues._rowCount, expectedResCount, `${format} merges microhet residue slot`);
+
+        const serComps = selectedCompIds(sData, [{ resname: 'SER' }]);
+        assert.equal(serComps.length, serCount, `${format}: { resname: 'SER' } atom count`);
+        assert.ok(serComps.every(c => c === 'SER'), `${format}: only SER atoms match { resname: 'SER' }`);
+
+        const proComps = selectedCompIds(sData, [{ resname: 'PRO' }]);
+        assert.equal(proComps.length, proCount, `${format}: { resname: 'PRO' } atom count without SER leak`);
+        assert.ok(proComps.every(c => c === 'PRO'), `${format}: no SER atoms leak into { resname: 'PRO' }`);
+
+        const bothComps = selectedCompIds(sData, [{ resname: ['PRO', 'SER'] }]);
+        assert.equal(bothComps.length, proCount + serCount, `${format}: union of PRO and SER`);
+    }
+});
+
+test('RepresentationController survives structure hash changes across Assembly->Model and differing-hierarchy multi-model switches', async t => {
+    // 1. Assembly -> Model switch on a dimeric PDB keeps representations alive and re-syncs cleanly.
+    const dimericPdb = [
+        'REMARK 350 BIOMOLECULE: 1',
+        'REMARK 350 APPLY THE FOLLOWING TO CHAINS: A',
+        'REMARK 350   BIOMT1   1  1.000000  0.000000  0.000000        0.00000',
+        'REMARK 350   BIOMT2   1  0.000000  1.000000  0.000000        0.00000',
+        'REMARK 350   BIOMT3   1  0.000000  0.000000  1.000000        0.00000',
+        'REMARK 350   BIOMT1   2  1.000000  0.000000  0.000000        0.00000',
+        'REMARK 350   BIOMT2   2  0.000000  1.000000  0.000000        0.00000',
+        'REMARK 350   BIOMT3   2  0.000000  0.000000  1.000000       10.00000',
+        'ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00  0.00           N',
+        'ATOM      2  CA  ALA A   1       1.450   0.000   0.000  1.00  0.00           C',
+        'ATOM      3  C   ALA A   1       2.000   1.350   0.000  1.00  0.00           C',
+        'ATOM      4  O   ALA A   1       1.300   2.350   0.000  1.00  0.00           O',
+        'ATOM      5  N   GLY A   2       3.350   1.350   0.000  1.00  0.00           N',
+        'ATOM      6  CA  GLY A   2       4.000   2.700   0.000  1.00  0.00           C',
+        'ATOM      7  C   GLY A   2       5.450   2.700   0.000  1.00  0.00           C',
+        'ATOM      8  O   GLY A   2       6.100   1.650   0.000  1.00  0.00           O',
+        'END', '',
+    ].join('\n');
+
+    const asmPlugin = new PluginContext(DefaultPluginSpec());
+    await asmPlugin.init();
+    t.after(() => asmPlugin.dispose());
+    const asmData = await asmPlugin.builders.data.rawData({ data: dimericPdb });
+    const asmTraj = await asmPlugin.builders.structure.parseTrajectory(asmData, 'pdb');
+    const asmModel = await asmPlugin.builders.structure.createModel(asmTraj);
+    const asmStruct = await asmPlugin.builders.structure.createStructure(asmModel, { name: 'assembly', params: { id: '1' } });
+    const asmController = new RepresentationController(asmPlugin);
+
+    const asmItems = [spec({ selection: [{ resid: 1 }], type: 'ball-and-stick' })];
+    await asmController.sync({ keep_defaults: false, items: asmItems });
+    assert.equal(visuals(asmPlugin).length, 1);
+    assert.equal(visuals(asmPlugin)[0].obj.data.sourceData.elementCount, 8, 'assembly selects both copies of ALA 1');
+    const hashBefore = asmStruct.cell.obj.data.hashCode;
+
+    // Switch StructureFromModel in place from Assembly -> Model (changes structure hashCode).
+    await asmPlugin.build().to(asmStruct).update({ type: { name: 'model', params: {} } }).commit();
+    const hashAfter = asmStruct.cell.obj.data.hashCode;
+    assert.notEqual(hashAfter, hashBefore, 'Assembly -> Model must change structure hashCode');
+    assert.equal(visuals(asmPlugin).length, 1, 'representation must not vanish after Assembly -> Model');
+    assert.notEqual(visuals(asmPlugin)[0].obj, StateObject.Null);
+    assert.equal(visuals(asmPlugin)[0].obj.data.sourceData.elementCount, 4, 'model selects 1 copy of ALA 1');
+
+    // Re-syncing the same spec (and then an updated spec) works cleanly without wedging.
+    await asmController.sync({ keep_defaults: false, items: asmItems });
+    assert.equal(visuals(asmPlugin).length, 1);
+    assert.equal(visuals(asmPlugin)[0].obj.data.sourceData.elementCount, 4);
+    await asmController.sync({ keep_defaults: false, items: [spec({ selection: [{ resid: 2 }], type: 'spacefill' })] });
+    assert.equal(visuals(asmPlugin).length, 1);
+    assert.equal(visuals(asmPlugin)[0].params.values.type.name, 'spacefill');
+    assert.equal(visuals(asmPlugin)[0].obj.data.sourceData.elementCount, 4);
+
+    // 2. Differing-hierarchy multi-model PDB preserves existing visuals and re-syncs cleanly on model switch.
+    const multiModelPdb = [
+        'MODEL        1',
+        'ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00  0.00           N',
+        'ATOM      2  CA  ALA A   1       1.450   0.000   0.000  1.00  0.00           C',
+        'ATOM      3  C   ALA A   1       2.000   1.350   0.000  1.00  0.00           C',
+        'ATOM      4  O   ALA A   1       1.300   2.350   0.000  1.00  0.00           O',
+        'ENDMDL',
+        'MODEL        2',
+        'ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00  0.00           N',
+        'ATOM      2  CA  ALA A   1       1.450   0.000   0.000  1.00  0.00           C',
+        'ATOM      3  C   ALA A   1       2.000   1.350   0.000  1.00  0.00           C',
+        'ATOM      4  O   ALA A   1       1.300   2.350   0.000  1.00  0.00           O',
+        'ATOM      5  N   VAL A   2       3.350   1.350   0.000  1.00  0.00           N',
+        'ATOM      6  CA  VAL A   2       4.000   2.700   0.000  1.00  0.00           C',
+        'ATOM      7  C   VAL A   2       5.450   2.700   0.000  1.00  0.00           C',
+        'ATOM      8  O   VAL A   2       6.100   1.650   0.000  1.00  0.00           O',
+        'ATOM      9  CB  VAL A   2       3.400   3.600   1.100  1.00  0.00           C',
+        'ENDMDL',
+        'END', '',
+    ].join('\n');
+
+    const mmPlugin = new PluginContext(DefaultPluginSpec());
+    await mmPlugin.init();
+    t.after(() => mmPlugin.dispose());
+    const mmData = await mmPlugin.builders.data.rawData({ data: multiModelPdb });
+    const mmTraj = await mmPlugin.builders.structure.parseTrajectory(mmData, 'pdb');
+    const mmModel = await mmPlugin.builders.structure.createModel(mmTraj, { modelIndex: 0 });
+    await mmPlugin.builders.structure.createStructure(mmModel);
+    const mmController = new RepresentationController(mmPlugin);
+
+    const mmItems = [
+        spec({ selection: [{ resname: 'ALA' }], type: 'ball-and-stick' }),
+        spec({ selection: [{ resname: 'VAL' }], type: 'spacefill' }),
+    ];
+    await mmController.sync({ keep_defaults: false, items: mmItems });
+    assert.equal(visuals(mmPlugin).length, 1, 'Model 1 matches ALA only');
+
+    // Switch to Model 2 (different atom count / hierarchy -> new Structure hashCode).
+    await mmPlugin.build().to(mmModel).update({ modelIndex: 1 }).commit();
+    assert.equal(visuals(mmPlugin).length, 1, 'existing ALA visual survives differing-hierarchy model switch');
+    assert.notEqual(visuals(mmPlugin)[0].obj, StateObject.Null);
+
+    await mmController.sync({ keep_defaults: false, items: mmItems });
+    assert.equal(visuals(mmPlugin).length, 2, 're-sync cleanly activates VAL visual on Model 2');
+    assert.deepEqual(
+        visuals(mmPlugin).map(cell => cell.obj.data.sourceData.elementCount).sort((a, b) => a - b),
+        [4, 5],
+    );
+});
+
+test('label measurement sanitizes XSS customText when visualParams.tooltip is empty or whitespace', async t => {
+    const { plugin } = await fixture(t);
+    const xssPayload = '<img src=x onerror=alert(1)>';
+    const escapedPayload = '&lt;img src=x onerror=alert(1)&gt;';
+
+    const findLabelCell = () => [...plugin.state.data.cells.values()]
+        .find(cell => cell.transform.transformer.id.includes('structure-selections-label-3d'));
+
+    for (const tooltip of ['', '   ', '\t\n ']) {
+        await clearMeasurements(plugin);
+        await addMeasurement(plugin, {
+            type: 'label',
+            selections: [[{ atom_index: 0 }]],
+            params: {
+                visualParams: { customText: xssPayload, tooltip, visuals: [] },
+            },
+        });
+        const labelCell = findLabelCell();
+        assert.ok(labelCell, `label cell created for tooltip=${JSON.stringify(tooltip)}`);
+        assert.equal(labelCell.status, 'ok');
+        assert.equal(labelCell.params.values.customText, xssPayload);
+        assert.equal(
+            labelCell.params.values.tooltip,
+            escapedPayload,
+            `tooltip=${JSON.stringify(tooltip)} must not overwrite escaped fallback tooltip`,
+        );
+    }
 });
