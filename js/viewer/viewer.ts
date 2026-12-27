@@ -21,10 +21,12 @@ import { defaultSceneSnapshot, nothingApplied, Scene } from '../scene/scene.ts';
 import type { ScenePart, SceneSession } from '../scene/scene.ts';
 import { selectionExpression, SelectionScriptError } from '../scene/selections.ts';
 import { getStructureSource, loadSource, resolveSourceFiles } from './sources.ts';
-import type { FileLoad } from './sources.ts';
+import type { FileLoad, ResolvedFile } from './sources.ts';
 import type {
     CameraState,
     ColorState,
+    CoordinatesSource,
+    FileSource,
     FrameFetcher,
     SceneSnapshot,
     ShownReport,
@@ -195,7 +197,8 @@ export class ViewerController {
     setAppearance(appearance: ViewerAppearance) {
         if (appearance.showPanels !== undefined && appearance.showPanels !== this.showPanels) {
             this.showPanels = appearance.showPanels;
-            this.plugin?.layout?.setProps({ showControls: appearance.showPanels });
+            (this.plugin?.layout as { updateProps?: (props: { showControls: boolean }) => void } | undefined)
+                ?.updateProps?.({ showControls: appearance.showPanels });
         }
         if (appearance.controls !== undefined) {
             this.player.applyInput({ showControls: appearance.controls });
@@ -363,12 +366,23 @@ export class ViewerController {
 
     private async ensurePlugin(revision: number) {
         if (this.plugin) return;
-        const plugin = await this.createPlugin(this.showPanels);
+        const initialShowPanels = this.showPanels;
+        const plugin = await this.createPlugin(initialShowPanels);
         if (this.disposed || revision !== this.revision) {
             plugin.dispose();
             return;
         }
         this.plugin = plugin;
+        const layout = plugin.layout as unknown as {
+            state?: { showControls?: boolean };
+            updateProps?: (props: { showControls: boolean }) => void;
+        } | undefined;
+        if (
+            this.showPanels !== initialShowPanels
+            || (layout?.state?.showControls !== undefined && layout.state.showControls !== this.showPanels)
+        ) {
+            layout?.updateProps?.({ showControls: this.showPanels });
+        }
         plugin.config?.set(PluginConfig.Viewport.ShowTrajectoryControls, false);
         plugin.config?.set(PluginConfig.Viewport.ShowAnimation, false);
         this.syncBackground();
@@ -425,9 +439,22 @@ export class ViewerController {
         try {
             let trajectory: FrameBackend | null = null;
             if (source.kind === 'coordinates') {
+                let resolved: CoordinatesSource<ResolvedFile> | null;
+                if ('url' in source.model) {
+                    const loaded = await resolveSourceFiles(source, session.aborts);
+                    if (!isCurrent()) return;
+                    if (!loaded || loaded.kind !== 'coordinates') {
+                        this.onFileRequest?.();
+                        return;
+                    }
+                    resolved = loaded;
+                } else {
+                    resolved = source as CoordinatesSource<FileSource>;
+                }
                 const backend = player.begin(plugin, source, this.fetchFrame);
                 session.own(() => backend.dispose());
-                let structure = getStructureSource(source);
+                let structure = getStructureSource(resolved);
+                resolved = null;
                 if (!structure || structure.kind !== 'data') {
                     throw new Error('Coordinate trajectory requires a model file.');
                 }

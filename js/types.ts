@@ -37,9 +37,9 @@ export interface NativeSource<File = FileSource | ServedFile> {
     coordinates: File;
 }
 
-export interface CoordinatesSource {
+export interface CoordinatesSource<File = FileSource | ServedFile> {
     kind: 'coordinates';
-    model: FileSource;
+    model: File;
     frame_count: number;
     atom_count: number;
     frames_data: Bytes;
@@ -58,7 +58,7 @@ export type LoadableSource =
     | { kind: 'pdb'; id: string }
     | StructureSource<FileSource>
     | NativeSource<FileSource>
-    | CoordinatesSource;
+    | CoordinatesSource<FileSource>;
 
 export type FrameFetcher = (frame: number, signal: AbortSignal) => Promise<Float32Array>;
 

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { decodeCoordinates, decodeXtcFrame } from '../js/codec.ts';
 import { TrajectoryPlayback } from '../js/playback/playback.ts';
 import { CoordinateFrames } from '../js/playback/trajectory.ts';
 import { deferred } from './helpers.mjs';
@@ -491,4 +492,161 @@ test('returning to the displayed frame avoids refetching unless another commit i
     commit1.resolve();
     await until(() => f.applied.at(-1) === 0 && f.state.displayedFrame === 0, 'frame 0 restored');
     f.player.dispose();
+});
+
+function buildUncompressedXtcFrame(coordsAngstrom, magic = 1995) {
+    const n = coordsAngstrom.length;
+    const bytes = new Uint8Array(56 + n * 12);
+    const dv = new DataView(bytes.buffer);
+    dv.setInt32(0, magic, false);
+    dv.setInt32(4, n, false);
+    dv.setInt32(52, n, false);
+    let pos = 56;
+    for (let i = 0; i < n; i++) {
+        dv.setFloat32(pos, coordsAngstrom[i][0] / 10, false);
+        dv.setFloat32(pos + 4, coordsAngstrom[i][1] / 10, false);
+        dv.setFloat32(pos + 8, coordsAngstrom[i][2] / 10, false);
+        pos += 12;
+    }
+    return bytes;
+}
+
+function buildCompressedXtcFrame12(magic = 1995, baseX = 100, baseY = 200, baseZ = 300) {
+    // 12 atoms with deltas in [0..3]^3 => sizeX=sizeY=sizeZ=4 => bitsize=7, 1 flag bit=0 => 1 byte/atom.
+    const natoms = 12;
+    const headerBytes = magic === 2023 ? 96 : 92;
+    const bytecnt = natoms;
+    const bytes = new Uint8Array(headerBytes + bytecnt);
+    const dv = new DataView(bytes.buffer);
+    dv.setInt32(0, magic, false);
+    dv.setInt32(4, natoms, false);
+    dv.setInt32(52, natoms, false);
+    dv.setFloat32(56, 1000, false); // precision=1000 => scale = 0.01 Angstrom
+    dv.setInt32(60, baseX, false);
+    dv.setInt32(64, baseY, false);
+    dv.setInt32(68, baseZ, false);
+    dv.setInt32(72, baseX + 3, false);
+    dv.setInt32(76, baseY + 3, false);
+    dv.setInt32(80, baseZ + 3, false);
+    dv.setInt32(84, 9, false); // smallidx = XTC_FIRST_IDX
+    if (magic === 2023) dv.setBigUint64(88, BigInt(bytecnt), false);
+    else dv.setUint32(88, bytecnt, false);
+
+    const expected = new Float32Array(natoms * 3);
+    for (let i = 0; i < natoms; i++) {
+        const dx = i % 4;
+        const dy = Math.floor(i / 4) % 4;
+        const dz = (i * 3) % 4;
+        const val = dx * 16 + dy * 4 + dz;
+        bytes[headerBytes + i] = val << 1;
+        expected[i] = (baseX + dx) * 0.01;
+        expected[natoms + i] = (baseY + dy) * 0.01;
+        expected[natoms * 2 + i] = (baseZ + dz) * 0.01;
+    }
+    return { bytes, expected, natoms };
+}
+
+test('decodeCoordinates handles encoding: xtc for magic 1995 & 2023, unaligned views, target reuse, and atom mismatch', () => {
+    for (const magic of [1995, 2023]) {
+        // Compressed (>9 atoms) path.
+        const { bytes, expected, natoms } = buildCompressedXtcFrame12(magic);
+        const padded = new Uint8Array(3 + bytes.byteLength + 5);
+        padded.fill(0xff);
+        padded.set(bytes, 3);
+        const unaligned = padded.subarray(3, 3 + bytes.byteLength);
+        assert.equal(unaligned.byteOffset, 3);
+
+        const target = new Float32Array(natoms * 3);
+        const decoded = decodeCoordinates({ encoding: 'xtc', atom_count: natoms }, unaligned, target);
+        assert.strictEqual(decoded, target, `magic ${magic}: reuses matching target Float32Array`);
+        for (let i = 0; i < expected.length; i++) {
+            assert.ok(Math.abs(decoded[i] - expected[i]) < 1e-5, `magic ${magic} idx ${i}`);
+        }
+
+        // Uncompressed (<=9 atoms) path with target reuse.
+        const smallRaw = buildUncompressedXtcFrame([[1.5, 2.5, 3.5], [-4.0, 5.0, 12.0]], magic);
+        const smallTarget = new Float32Array(6);
+        const smallDecoded = decodeCoordinates({ encoding: 'xtc', atom_count: 2 }, smallRaw, smallTarget);
+        assert.strictEqual(smallDecoded, smallTarget);
+        assert.deepEqual([...smallDecoded].map(v => Number(v.toFixed(3))), [1.5, -4, 2.5, 5, 3.5, 12]);
+
+        // Atom-count mismatch throws before mutating target.
+        const guardTarget = Float32Array.from({ length: 15 }, () => 42);
+        assert.throws(
+            () => decodeCoordinates({ encoding: 'xtc', atom_count: 5 }, bytes, guardTarget),
+            /atom count mismatch/,
+        );
+        assert.deepEqual([...guardTarget], Array(15).fill(42));
+    }
+});
+
+test('fetchServedFrame decodes X-Anymol-Encoding: xtc HTTP responses without comm fallback', async t => {
+    const realFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = realFetch; });
+
+    const frame0 = buildUncompressedXtcFrame([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], 1995);
+    const frame1 = buildUncompressedXtcFrame([[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]], 2023);
+    const xtcFrames = [frame0, frame1];
+
+    globalThis.fetch = async url => {
+        const frame = Number(url.split('/').at(-1));
+        return new Response(xtcFrames[frame], {
+            status: 200,
+            headers: {
+                'x-anymol-frame': '1',
+                'x-anymol-encoding': 'xtc',
+            },
+        });
+    };
+
+    const f = fixture({ framesUrl: 'http://xtc-kernel/token/frames', frameCount: 2, intervalMs: 0 });
+    const captured = [];
+    const origBuild = f.plugin.build;
+    f.plugin.build = () => ({
+        to: () => ({
+            update: params => {
+                if (params.atomicCoordinateFrame) {
+                    captured.push({
+                        frame: params.frameIndex,
+                        x: [...params.atomicCoordinateFrame.x],
+                        y: [...params.atomicCoordinateFrame.y],
+                        z: [...params.atomicCoordinateFrame.z],
+                    });
+                }
+                return origBuild().to().update(params);
+            },
+        }),
+    });
+
+    await load(f);
+    f.setInput({ playing: true });
+    await until(() => !f.state.playing, 'XTC HTTP playback');
+    assert.deepEqual(f.displayed, [0, 1]);
+    assert.deepEqual(f.sent, [], 'XTC HTTP streaming must not fall back to comm');
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0].frame, 1);
+    assert.deepEqual(captured[0].x.map(v => Number(v.toFixed(3))), [7, 10]);
+    assert.deepEqual(captured[0].y.map(v => Number(v.toFixed(3))), [8, 11]);
+    assert.deepEqual(captured[0].z.map(v => Number(v.toFixed(3))), [9, 12]);
+    f.player.dispose();
+});
+
+test('decodeXtcFrame rejects mismatched lsize for natoms <= 9 and subnormal precision', () => {
+    for (const magic of [1995, 2023]) {
+        const small = buildUncompressedXtcFrame([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], magic);
+        const badLsize = new Uint8Array(small);
+        new DataView(badLsize.buffer).setInt32(52, 99, false);
+        assert.throws(
+            () => decodeXtcFrame(badLsize, undefined, 2),
+            /Mismatched XTC uncompressed atom count/,
+        );
+
+        const { bytes: compressed, natoms } = buildCompressedXtcFrame12(magic);
+        const badPrec = new Uint8Array(compressed);
+        new DataView(badPrec.buffer).setFloat32(56, 1.4e-45, false);
+        assert.throws(
+            () => decodeXtcFrame(badPrec, undefined, natoms),
+            /Invalid XTC precision/,
+        );
+    }
 });

@@ -67,7 +67,14 @@ async function fetchServedFrame(
         }
         if (!response.ok || response.headers.get('x-anymol-frame') !== '1') return null;
         const buffer = await response.arrayBuffer();
-        if (response.headers.get('x-anymol-encoding') === 'uint16') {
+        const encoding = response.headers.get('x-anymol-encoding');
+        if (encoding === 'xtc') {
+            return {
+                kind: 'frame',
+                decode: () => decodeCoordinates({ encoding: 'xtc', atom_count: atomCount }, buffer),
+            };
+        }
+        if (encoding === 'uint16') {
             const parts = (response.headers.get('x-anymol-origin') ?? '').split(',').map(Number);
             const scale = Number(response.headers.get('x-anymol-scale'));
             if (parts.length !== 3 || !parts.every(Number.isFinite) || !(scale > 0) || !Number.isFinite(scale)) {

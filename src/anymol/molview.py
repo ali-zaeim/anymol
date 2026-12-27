@@ -24,7 +24,7 @@ from typing import (
 import anywidget
 import traitlets
 
-from . import _scene, _sources
+from . import _bundle, _scene, _sources
 from ._scene import (
     clean_error_text,
     coerce_background,
@@ -68,6 +68,7 @@ from .types import (
 if TYPE_CHECKING:
     import numpy as np
 
+    from ._streamers import LocalTrajectoryStreamer
     from ._trajectory import CoordinateStream
 
 _EMPTY_SOURCE: dict[str, Any] = {"kind": "empty"}
@@ -126,9 +127,16 @@ def _register_marimo_cleanup(target: Any) -> None:
     try:
         from marimo._runtime.cell_lifecycle_item import CellLifecycleItem
         from marimo._runtime.context import ContextNotInitializedError, get_context
-
+    except ImportError:
+        return
+    try:
         context = get_context()
-    except (ImportError, ContextNotInitializedError):
+    except ContextNotInitializedError:
+        return
+    except Exception:
+        return
+    registry = getattr(context, "cell_lifecycle_registry", None)
+    if registry is None:
         return
 
     ref = weakref.ref(target)
@@ -142,7 +150,7 @@ def _register_marimo_cleanup(target: Any) -> None:
                 obj.close()
             return True
 
-    context.cell_lifecycle_registry.add(_CellCleanup())
+    registry.add(_CellCleanup())
 
 
 class MolView(anywidget.AnyWidget):
@@ -286,7 +294,9 @@ class MolView(anywidget.AnyWidget):
         self._source_failed = False
         self._nav_seq = 0
         self._frame_indices = range(0)
-        self._trajectory_provider: Optional[CoordinateStream] = None
+        self._trajectory_provider: Optional[
+            CoordinateStream | LocalTrajectoryStreamer
+        ] = None
         self._trajectory_lock = threading.Lock()
         self._frames_url_released = False
 
@@ -295,7 +305,13 @@ class MolView(anywidget.AnyWidget):
         strict_bool(show_playback, "show_playback")
         strict_bool(show_panels, "show_panels")
         coerced_bg = coerce_background(background)
-        source = _sources.build_source(
+
+        def _open_streamer(path: pathlib.Path, fmt: str) -> Any:
+            from . import _streamers
+
+            return _streamers.open_trajectory_streamer(path, fmt)
+
+        source, streamer = _sources.build_source_with_streamer(
             topology=topology,
             content=content,
             format=format,
@@ -303,9 +319,22 @@ class MolView(anywidget.AnyWidget):
             trajectory=trajectory,
             trajectory_content=trajectory_content,
             trajectory_format=trajectory_format,
+            open_streamer=_open_streamer,
         )
 
+        frames_url: Optional[str] = None
+        widget_initialized = False
+        use_bundle_shim = (
+            type(self)._esm is MolView._esm
+            and type(self)._css is MolView._css
+            and _bundle.use_shim()
+        )
         try:
+            if use_bundle_shim:
+                self.add_traits(
+                    _esm=traitlets.Unicode(_bundle.shim_esm()).tag(sync=True),
+                    _css=traitlets.Unicode("").tag(sync=True),
+                )
             super().__init__(
                 _controls=show_playback,
                 _width=width,
@@ -313,10 +342,31 @@ class MolView(anywidget.AnyWidget):
                 _show_panels=show_panels,
                 _background=coerced_bg,
             )
-            if source["kind"] != "empty":
+            widget_initialized = True
+            if use_bundle_shim:
+                self.on_msg(self._handle_bundle_message)
+            if streamer is not None:
+                self._frame_indices = range(streamer.frame_count)
+                self._trajectory_provider = streamer
+                try:
+                    frames_url = _sources.serve_frames(self._read_served_frame)
+                except OSError:
+                    frames_url = None
+                self._source = {**source, "frames_url": frames_url}
+                self.on_msg(self._handle_trajectory_message)
+            elif source["kind"] != "empty":
                 self._source = dict(source)
         except BaseException:
+            if frames_url is not None:
+                _sources.release_url(frames_url)
             _sources.release_files(source)
+            if streamer is not None:
+                self._trajectory_provider = None
+                streamer.close()
+            if widget_initialized:
+                self.close()
+                if (layout := getattr(self, "layout", None)) is not None:
+                    layout.close()
             raise
 
         _register_marimo_cleanup(self)
@@ -1070,7 +1120,9 @@ class MolView(anywidget.AnyWidget):
             self._frames_url_released = True
             _sources.release_url(url)
 
-    def _read_served_frame(self, frame_part: str) -> Optional[memoryview]:
+    def _read_served_frame(
+        self, frame_part: str
+    ) -> Optional[memoryview | tuple[dict[str, str], memoryview]]:
         try:
             frame = int(frame_part)
         except ValueError as error:
@@ -1081,8 +1133,32 @@ class MolView(anywidget.AnyWidget):
         provider = self._trajectory_provider
         if provider is None:
             return None
+        read_wire = getattr(provider, "read_wire_frame", None)
+        if read_wire is not None:
+            if getattr(provider, "lock_free", False):
+                result = read_wire(source_frame)
+                if result is None:
+                    with self._trajectory_lock:
+                        self._release_frames_url()
+                    return None
+            else:
+                with self._trajectory_lock:
+                    provider = self._trajectory_provider
+                    if provider is None:
+                        return None
+                    locked_read_wire = getattr(provider, "read_wire_frame", None)
+                    if locked_read_wire is None:
+                        return None
+                    result = locked_read_wire(source_frame)
+                    if result is None:
+                        self._release_frames_url()
+                        return None
+            headers, payload = result
+            view = memoryview(payload).cast("B")
+            return (headers, view) if headers else view
         if getattr(provider, "lock_free", False):
-            coordinates = provider.served_frame(source_frame)
+            served_fn = getattr(provider, "served_frame")
+            coordinates = served_fn(source_frame)
             if coordinates is None:
                 with self._trajectory_lock:
                     self._release_frames_url()
@@ -1092,7 +1168,8 @@ class MolView(anywidget.AnyWidget):
             provider = self._trajectory_provider
             if provider is None:
                 return None
-            coordinates = provider.served_frame(source_frame)
+            served_fn = getattr(provider, "served_frame")
+            coordinates = served_fn(source_frame)
             if coordinates is None:
                 self._release_frames_url()
                 return None
@@ -1107,6 +1184,9 @@ class MolView(anywidget.AnyWidget):
             if provider is None:
                 raise RuntimeError("Trajectory stream is closed.")
             return provider.read(source_frame)
+
+    def _handle_bundle_message(self, _widget: Any, content: Any, _buffers: Any) -> None:
+        _bundle.handle_bundle_message(self, content)
 
     def _handle_trajectory_message(
         self, _widget: Any, content: Any, _buffers: Any
@@ -1151,6 +1231,9 @@ class MolView(anywidget.AnyWidget):
             embedded = _sources.embedded_files(self._source)
         except Exception as error:
             _sources.release_files(self._source)
+            if self._source.get("frames_url"):
+                with self._trajectory_lock:
+                    self._frames_url_released = True
             self._source_failed = True
             with self.hold_sync():
                 self._file_request = False
@@ -1166,12 +1249,21 @@ class MolView(anywidget.AnyWidget):
                     },
                 )
             return
-        if embedded:
+        clear_frames_url = self._source.get("kind") == "coordinates" and bool(
+            self._source.get("frames_url")
+        )
+        updated: Optional[dict[str, Any]] = None
+        if embedded or clear_frames_url:
             _sources.release_files(self._source)
+            updated = {**self._source, **embedded}
+            if updated.get("kind") == "coordinates":
+                updated["frames_url"] = None
+                with self._trajectory_lock:
+                    self._frames_url_released = True
         with self.hold_sync():
             self._file_request = False
-            if embedded:
-                self._source = {**self._source, **embedded}
+            if updated is not None:
+                self._source = updated
 
     def close(self) -> None:
         """Close the widget and release served files, trajectory readers, and any attached `LinkedView`.

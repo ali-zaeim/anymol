@@ -26,7 +26,7 @@ import {
     attachIonWaterStructConn,
     isMetalElement,
 } from './topology.ts';
-import { isTopologyFormat } from '../viewer/sources.ts';
+import { isTopologyFormat, resolveTrajectoryFormat } from '../viewer/sources.ts';
 import type { FileLoad, Format } from '../viewer/sources.ts';
 
 export const TrajectoryFromTopology = PluginStateTransform.BuiltIn({
@@ -294,7 +294,10 @@ export async function loadTrajectoryStructure(
         }
         trajectory = await plugin.build().to(parsed.topology).apply(TrajectoryFromTopology).commit({ revertOnError: true });
     } else {
-        trajectory = await builder.parseTrajectory(data, structureSource.format as Format);
+        trajectory = await builder.parseTrajectory(
+            data,
+            resolveTrajectoryFormat(plugin, structureSource.format as Format),
+        );
     }
     if (backend.disposed) return null;
 

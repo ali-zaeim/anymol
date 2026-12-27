@@ -49,6 +49,9 @@ _BINARY_FORMATS = {"bcif", "dcd", "xtc", "trr", "nctraj"}
 _MAX_INLINE_BYTES = 512 * 1024 * 1024
 _PDB_ID = re.compile(r"[0-9][a-z0-9]{3}|pdb_[0-9a-z]{8}")
 _HEADER_NAME_RE = re.compile(r"[A-Za-z0-9!#$%&'*+\-.^_`|~]+")
+_RESERVED_FRAME_HEADERS = frozenset(
+    {"content-length", "connection", "transfer-encoding"}
+)
 _SENDMSG_FALLBACK_ERRNOS = frozenset(
     code
     for name in ("ENOSYS", "EOPNOTSUPP", "ENOTSUP", "EINVAL")
@@ -70,6 +73,23 @@ _STATUS_REASONS = {
     404: "Not Found",
     500: "Internal Server Error",
 }
+
+
+def _validate_frame_header(name: Any, value: Any) -> tuple[str, str]:
+    k, v = str(name), str(value)
+    if not _HEADER_NAME_RE.fullmatch(k):
+        raise ValueError("Invalid response header.")
+    lower = k.lower()
+    if lower in _RESERVED_FRAME_HEADERS or lower.startswith("access-control-"):
+        raise ValueError("Invalid response header.")
+    if "\r" in v or "\n" in v or "\x00" in v:
+        raise ValueError("Invalid response header.")
+    try:
+        k.encode("ascii")
+        v.encode("latin-1")
+    except UnicodeEncodeError as error:
+        raise ValueError("Invalid response header.") from error
+    return k, v
 
 
 def _sanitize_request_headers(values: list[str] | None) -> Optional[str]:
@@ -139,7 +159,7 @@ class NativeSource(TypedDict):
 
 class CoordinatesSource(TypedDict):
     kind: Literal["coordinates"]
-    model: InlineFile
+    model: Union[InlineFile, ServedFile]
     frame_count: int
     atom_count: int
     frames_data: bytes
@@ -278,15 +298,19 @@ def _http_classes() -> tuple[
                     if extra_headers
                     else ""
                 )
-                header_bytes = (
-                    f"HTTP/1.1 {status} {reason}\r\n"
-                    f"{_CORS_HEADERS if cors else ''}"
-                    f"{connection}"
-                    f"Content-Type: {content_type}\r\n"
-                    f"Content-Length: {body_len}\r\n"
-                    "Cache-Control: no-store\r\n"
-                    f"{extra}\r\n"
-                ).encode("latin-1")
+                try:
+                    header_bytes = (
+                        f"HTTP/1.1 {status} {reason}\r\n"
+                        f"{_CORS_HEADERS if cors else ''}"
+                        f"{connection}"
+                        f"Content-Type: {content_type}\r\n"
+                        f"Content-Length: {body_len}\r\n"
+                        "Cache-Control: no-store\r\n"
+                        f"{extra}\r\n"
+                    ).encode("latin-1")
+                except UnicodeEncodeError:
+                    self.close_connection = True
+                    return
                 try:
                     if body_len > 0 and hasattr(self.connection, "sendmsg"):
                         body_view = (
@@ -331,10 +355,24 @@ def _http_classes() -> tuple[
                     self._send_bytes(404, b"", cors=False)
                     return
                 try:
-                    raw_payload = reader(frame_part)
-                    payload = (
-                        None if raw_payload is None else _normalize_buffer(raw_payload)
-                    )
+                    raw_result = reader(frame_part)
+                    extra_headers: list[tuple[str, str]] = [("X-Anymol-Frame", "1")]
+                    if raw_result is None:
+                        payload = None
+                    elif isinstance(raw_result, tuple) and len(raw_result) == 2:
+                        header_map, raw_payload = raw_result
+                        payload = (
+                            None
+                            if raw_payload is None
+                            else _normalize_buffer(raw_payload)
+                        )
+                        if header_map:
+                            for name, value in header_map.items():
+                                extra_headers.append(
+                                    _validate_frame_header(name, value)
+                                )
+                    else:
+                        payload = _normalize_buffer(raw_result)
                 except Exception as error:
                     self._send_bytes(
                         500,
@@ -346,7 +384,7 @@ def _http_classes() -> tuple[
                 if payload is None:
                     self._send_bytes(404, b"")
                     return
-                self._send_bytes(200, payload, extra_headers=(("X-Anymol-Frame", "1"),))
+                self._send_bytes(200, payload, extra_headers=tuple(extra_headers))
 
             def _send_file(self, token: str) -> None:
                 with _lock:
@@ -631,7 +669,7 @@ def pdb_source(pdb_id: str) -> PdbSource:
     return {"kind": "pdb", "id": normalized}
 
 
-def build_source(
+def build_source_with_streamer(
     *,
     topology: Any = None,
     content: Any = None,
@@ -640,7 +678,8 @@ def build_source(
     trajectory: Any = None,
     trajectory_content: Any = None,
     trajectory_format: Optional[str] = None,
-) -> Union[EmptySource, PdbSource, StructureSource, NativeSource]:
+    open_streamer: Optional[Callable[[pathlib.Path, str], Any]] = None,
+) -> tuple[Source, Any]:
     primary_count = sum(item is not None for item in (topology, content, pdb_id))
     if primary_count > 1:
         raise ValueError("Provide at most one of `topology`, `content`, or `pdb_id`.")
@@ -658,14 +697,14 @@ def build_source(
             raise ValueError(
                 "`pdb_id` cannot be combined with format or trajectory options."
             )
-        return pdb_source(pdb_id)
+        return pdb_source(pdb_id), None
 
     if primary_count == 0:
         if has_extra:
             raise ValueError(
                 "Format and trajectory options require `topology` or `content`."
             )
-        return {"kind": "empty"}
+        return {"kind": "empty"}, None
 
     if trajectory_format is not None and not has_trajectory:
         raise ValueError(
@@ -692,7 +731,7 @@ def build_source(
             binary=binary,
             data_name="content",
         )
-        return {"kind": "structure", "model": model}
+        return {"kind": "structure", "model": model}, None
 
     model_fmt, model_binary = _model_format(
         resolved_path, format, "pdb", allow_topology=True
@@ -708,6 +747,19 @@ def build_source(
         traj_fmt, traj_binary = _trajectory_format(
             resolved_traj_path, trajectory_format
         )
+        if resolved_traj_path is not None and open_streamer is not None:
+            streamer = open_streamer(resolved_traj_path, traj_fmt)
+            if streamer is not None:
+                return (
+                    coordinates_source(
+                        model,
+                        frame_count=streamer.frame_count,
+                        atom_count=streamer.atom_count,
+                        frames_data=b"",
+                        frames_url=None,
+                    ),
+                    streamer,
+                )
         coordinates = _file_descriptor(
             path=resolved_traj_path,
             data=trajectory_content,
@@ -718,11 +770,34 @@ def build_source(
     except BaseException:
         release_files({"model": model})
         raise
-    return {"kind": "native", "model": model, "coordinates": coordinates}
+    return {"kind": "native", "model": model, "coordinates": coordinates}, None
+
+
+def build_source(
+    *,
+    topology: Any = None,
+    content: Any = None,
+    format: Optional[str] = None,
+    pdb_id: Optional[str] = None,
+    trajectory: Any = None,
+    trajectory_content: Any = None,
+    trajectory_format: Optional[str] = None,
+) -> Union[EmptySource, PdbSource, StructureSource, NativeSource]:
+    source, _ = build_source_with_streamer(
+        topology=topology,
+        content=content,
+        format=format,
+        pdb_id=pdb_id,
+        trajectory=trajectory,
+        trajectory_content=trajectory_content,
+        trajectory_format=trajectory_format,
+    )
+    assert source["kind"] != "coordinates"
+    return source
 
 
 def coordinates_source(
-    model: InlineFile,
+    model: Union[InlineFile, ServedFile],
     *,
     frame_count: int,
     atom_count: int,

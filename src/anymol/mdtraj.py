@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import numbers
 import operator
 import weakref
@@ -97,6 +98,204 @@ _NUCLEIC_RESNAMES = frozenset(
 )
 _CA_ION_RESNAMES = frozenset({"CA", "CA2", "CA2+", "CAL"})
 
+# Exact 27 residue names in MDTraj's residues.xml that declare <Bond from="-C" to="N"/>.
+_MDTRAJ_STD_PEPTIDE_NEXT = frozenset(
+    {
+        "AIB",
+        "ALA",
+        "ARG",
+        "ASN",
+        "ASP",
+        "CYS",
+        "FOR",
+        "GLN",
+        "GLU",
+        "GLY",
+        "HIS",
+        "ILE",
+        "LEU",
+        "LYS",
+        "MET",
+        "NH2",
+        "NME",
+        "ORN",
+        "PCA",
+        "PHE",
+        "PRO",
+        "SER",
+        "THR",
+        "TRP",
+        "TYR",
+        "UNK",
+        "VAL",
+    }
+)
+# Exact 8 residue names in MDTraj's residues.xml that declare <Bond from="-OP3" to="P"/>.
+_MDTRAJ_STD_NUCLEIC_NEXT = frozenset({"A", "C", "G", "U", "DA", "DC", "DG", "DT"})
+_MDTRAJ_NTERM_CAPS = frozenset({"ACE", "FOR"})
+_MDTRAJ_CTERM_CAPS = frozenset({"NH2", "NME"})
+
+_WATER_RESNAMES = frozenset(
+    {
+        "HOH",
+        "WAT",
+        "SOL",
+        "DOD",
+        "H2O",
+        "OH2",
+        "TIP",
+        "TIP3",
+        "TIP3P",
+        "TIP4",
+        "TIP4P",
+        "TIP4PEW",
+        "TIP5",
+        "TIP5P",
+        "SPC",
+        "SPCE",
+        "OPC",
+        "OPC3",
+        "SWM4",
+    }
+)
+_STD_POLYMER_RESNAMES = frozenset(
+    {
+        "ALA",
+        "ARG",
+        "ASN",
+        "ASP",
+        "CYS",
+        "CYX",
+        "GLN",
+        "GLU",
+        "GLY",
+        "HID",
+        "HIE",
+        "HIP",
+        "HIS",
+        "ILE",
+        "LEU",
+        "LYS",
+        "MET",
+        "PHE",
+        "PRO",
+        "SER",
+        "THR",
+        "TRP",
+        "TYR",
+        "VAL",
+        "A",
+        "C",
+        "G",
+        "U",
+        "DA",
+        "DC",
+        "DG",
+        "DT",
+    }
+)
+_METALS = frozenset(
+    {
+        "LI",
+        "BE",
+        "NA",
+        "MG",
+        "AL",
+        "K",
+        "CA",
+        "SC",
+        "TI",
+        "V",
+        "CR",
+        "MN",
+        "FE",
+        "CO",
+        "NI",
+        "CU",
+        "ZN",
+        "GA",
+        "RB",
+        "SR",
+        "Y",
+        "ZR",
+        "NB",
+        "MO",
+        "TC",
+        "RU",
+        "RH",
+        "PD",
+        "AG",
+        "CD",
+        "IN",
+        "SN",
+        "CS",
+        "BA",
+        "LA",
+        "CE",
+        "PR",
+        "ND",
+        "PM",
+        "SM",
+        "EU",
+        "GD",
+        "TB",
+        "DY",
+        "HO",
+        "ER",
+        "TM",
+        "YB",
+        "LU",
+        "HF",
+        "TA",
+        "W",
+        "RE",
+        "OS",
+        "IR",
+        "PT",
+        "AU",
+        "HG",
+        "TL",
+        "PB",
+        "BI",
+        "PO",
+        "FR",
+        "RA",
+        "AC",
+        "TH",
+        "PA",
+        "U",
+        "NP",
+        "PU",
+        "AM",
+        "CM",
+        "BK",
+        "CF",
+        "ES",
+        "FM",
+        "MD",
+        "NO",
+        "LR",
+    }
+)
+_NON_HEAVY_COVALENT_ELEMENTS = _METALS | frozenset({"", "H", "D", "X"})
+
+_MIC_SHIFTS = np.array(
+    [[i, j, k] for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)],
+    dtype=np.float64,
+)
+_BOGUS_INTER_DIST_NM = 0.25
+_BOGUS_INTER_DIST2_NM = _BOGUS_INTER_DIST_NM * _BOGUS_INTER_DIST_NM
+_MIN_COVALENT_DIST_NM = 0.01
+_MIN_COVALENT_DIST2_NM = _MIN_COVALENT_DIST_NM * _MIN_COVALENT_DIST_NM
+_DISULFIDE_MAX_DIST_NM = 0.25
+_DISULFIDE_MAX_DIST2_NM = _DISULFIDE_MAX_DIST_NM * _DISULFIDE_MAX_DIST_NM
+_ADJ_COVALENT_MAX_DIST_NM = 0.185
+_ADJ_COVALENT_MAX_DIST2_NM = _ADJ_COVALENT_MAX_DIST_NM * _ADJ_COVALENT_MAX_DIST_NM
+_ISO_COVALENT_MAX_DIST_NM = 0.188
+_ISO_COVALENT_MAX_DIST2_NM = _ISO_COVALENT_MAX_DIST_NM * _ISO_COVALENT_MAX_DIST_NM
+_ISO_BBOX_PAD_NM = 0.20
+
+_AG_INDEX = operator.attrgetter("index")
 _AG_NAME = operator.attrgetter("name")
 _AG_ELEMENT = operator.attrgetter("element")
 _AG_RESSEQ = operator.attrgetter("resSeq")
@@ -246,9 +445,718 @@ def _fill_chain_fallbacks(chain_explicit: list[str], extra_used: set[str]) -> li
     return resolved
 
 
+def _prepare_mic_box(
+    box0_nm: Optional[np.ndarray],
+) -> Optional[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    if box0_nm is None:
+        return None
+    box = np.asarray(box0_nm, dtype=np.float64)
+    if box.shape != (3, 3) or not bool(np.all(np.isfinite(box))):
+        return None
+    if abs(float(np.linalg.det(box))) < 1e-6:
+        return None
+    return box, np.linalg.inv(box), _MIC_SHIFTS @ box
+
+
+def _min_image_dist_nm(
+    dr: np.ndarray,
+    box0_nm: Optional[np.ndarray],
+    *,
+    _prepared_box: Optional[tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
+) -> float:
+    """Compute exact Euclidean or 27-image triclinic minimum-image distance in nm."""
+    dr64 = np.asarray(dr, dtype=np.float64)
+    raw_d2 = float(np.dot(dr64, dr64))
+    if not np.isfinite(raw_d2):
+        return float("nan")
+    prepared = _prepared_box if _prepared_box is not None else _prepare_mic_box(box0_nm)
+    if prepared is None:
+        return float(np.sqrt(raw_d2))
+    box, inv_box, shift_vecs = prepared
+    frac = dr64 @ inv_box
+    base = (frac - np.round(frac)) @ box
+    cand = base[None, :] - shift_vecs
+    cand_d2 = np.einsum("ij,ij->i", cand, cand)
+    return float(np.sqrt(min(raw_d2, float(cand_d2.min()))))
+
+
+def _filter_mdtraj_standard_bonds(
+    raw_bonds: Any,
+    pa: np.ndarray,
+    pb: np.ndarray,
+    res_idx: np.ndarray,
+    xyz0_nm: np.ndarray,
+    box0_nm: Optional[np.ndarray],
+) -> Optional[list[int]]:
+    """Return ascending indices of bogus MDTraj create_standard_bonds() links to drop, or None."""
+    n_atoms = len(res_idx)
+    if (
+        len(pa) == 0
+        or xyz0_nm.ndim != 2
+        or xyz0_nm.shape[1] != 3
+        or xyz0_nm.shape[0] < n_atoms
+        or int(pa.min()) < 0
+        or int(pb.min()) < 0
+        or int(pa.max()) >= n_atoms
+        or int(pb.max()) >= n_atoms
+    ):
+        return None
+
+    inter_idx = np.flatnonzero(res_idx[pa] != res_idx[pb])
+    if len(inter_idx) == 0:
+        return None
+
+    diff = xyz0_nm[pb[inter_idx]] - xyz0_nm[pa[inter_idx]]
+    d2 = np.einsum("ij,ij->i", diff, diff)
+    long_rel = np.flatnonzero(d2 > _BOGUS_INTER_DIST2_NM)
+    if len(long_rel) == 0:
+        return None
+
+    drop: list[int] = []
+    chain_pos_cache: dict[int, dict[int, int]] = {}
+    box_ready = False
+    prepared_box: Optional[tuple[np.ndarray, np.ndarray, np.ndarray]] = None
+
+    for bi in inter_idx[long_rel].tolist():
+        bond = raw_bonds[bi]
+        if bond.type is not None or bond.order is not None:
+            continue
+        a1, a2 = bond[0], bond[1]
+        n1, n2 = a1.name, a2.name
+        if not (
+            (n1 == "C" and n2 == "N")
+            or (n1 == "N" and n2 == "C")
+            or (n1 == "OP3" and n2 == "P")
+            or (n1 == "P" and n2 == "OP3")
+        ):
+            continue
+
+        r1, r2 = a1.residue, a2.residue
+        ch = r1.chain
+        if ch.index != r2.chain.index:
+            continue
+
+        ch_res = getattr(ch, "_residues", None)
+        if not isinstance(ch_res, list):
+            ch_res = list(ch.residues)
+        if len(ch_res) < 2:
+            continue
+
+        base_idx = ch_res[0].index
+        p1 = r1.index - base_idx
+        p2 = r2.index - base_idx
+        if not (
+            0 <= p1 < len(ch_res)
+            and 0 <= p2 < len(ch_res)
+            and ch_res[p1] is r1
+            and ch_res[p2] is r2
+        ):
+            pos_map = chain_pos_cache.get(id(ch))
+            if pos_map is None:
+                pos_map = {id(r): idx for idx, r in enumerate(ch_res)}
+                chain_pos_cache[id(ch)] = pos_map
+            p1 = pos_map.get(id(r1), -9)
+            p2 = pos_map.get(id(r2), -9)
+
+        idx1 = int(pa[bi])
+        idx2 = int(pb[bi])
+        if p2 == p1 + 1:
+            a_prev, a_next, r_prev, r_next, idx_prev, idx_next = (
+                a1,
+                a2,
+                r1,
+                r2,
+                idx1,
+                idx2,
+            )
+        elif p1 == p2 + 1:
+            a_prev, a_next, r_prev, r_next, idx_prev, idx_next = (
+                a2,
+                a1,
+                r2,
+                r1,
+                idx2,
+                idx1,
+            )
+        else:
+            continue
+
+        is_bogus_cn = (
+            a_prev.name == "C"
+            and a_next.name == "N"
+            and r_next.name in _MDTRAJ_STD_PEPTIDE_NEXT
+            and (
+                int(r_next.resSeq) - int(r_prev.resSeq) != 1
+                or (
+                    r_prev.name in _MDTRAJ_NTERM_CAPS
+                    and r_next.name in _MDTRAJ_CTERM_CAPS
+                )
+            )
+        )
+        is_bogus_op3 = (
+            not is_bogus_cn
+            and a_prev.name == "OP3"
+            and a_next.name == "P"
+            and r_next.name in _MDTRAJ_STD_NUCLEIC_NEXT
+        )
+        if not (is_bogus_cn or is_bogus_op3):
+            continue
+
+        if not box_ready:
+            prepared_box = _prepare_mic_box(box0_nm)
+            box_ready = True
+        dist_nm = _min_image_dist_nm(
+            xyz0_nm[idx_next] - xyz0_nm[idx_prev],
+            None,
+            _prepared_box=prepared_box,
+        )
+        if dist_nm > _BOGUS_INTER_DIST_NM:
+            drop.append(bi)
+
+    return drop if drop else None
+
+
+def _key_in_sorted(key: int, sorted_keys: np.ndarray) -> bool:
+    if len(sorted_keys) == 0:
+        return False
+    pos = int(np.searchsorted(sorted_keys, key))
+    return pos < len(sorted_keys) and int(sorted_keys[pos]) == key
+
+
+def _keys_in_sorted(keys: np.ndarray, sorted_keys: np.ndarray) -> np.ndarray:
+    if len(sorted_keys) == 0 or len(keys) == 0:
+        return np.zeros(len(keys), dtype=bool)
+    pos = np.searchsorted(sorted_keys, keys)
+    valid = pos < len(sorted_keys)
+    out = np.zeros(len(keys), dtype=bool)
+    out[valid] = sorted_keys[pos[valid]] == keys[valid]
+    return out
+
+
+def _has_valid_coords(shown_xyz: np.ndarray) -> bool:
+    if shown_xyz.ndim != 2 or shown_xyz.shape[1] != 3 or shown_xyz.shape[0] < 2:
+        return False
+    n = shown_xyz.shape[0]
+    step = max(1, n // 256)
+    sample = shown_xyz[::step]
+    sample_finite = sample[np.all(np.isfinite(sample), axis=1)]
+    if sample_finite.shape[0] >= 2 and bool(
+        np.any(
+            sample_finite.max(axis=0).astype(np.float64)
+            - sample_finite.min(axis=0).astype(np.float64)
+            > 1e-4
+        )
+    ):
+        return True
+    if step == 1:
+        return False
+    finite = shown_xyz[np.all(np.isfinite(shown_xyz), axis=1)]
+    if finite.shape[0] < 2:
+        return False
+    return bool(
+        np.any(
+            finite.max(axis=0).astype(np.float64)
+            - finite.min(axis=0).astype(np.float64)
+            > 1e-4
+        )
+    )
+
+
+def _has_missing_covalent_bonds(
+    *,
+    atom_count: int,
+    atom_names: list[str],
+    elements_col: PreEncodedStringColumn,
+    comp_col: Any,
+    comp_table_for_check: Optional[list[str]],
+    dense_res: np.ndarray,
+    counts: np.ndarray,
+    dense_chain: np.ndarray,
+    inter_a: np.ndarray,
+    inter_b: np.ndarray,
+    shown_xyz: np.ndarray,
+) -> bool:
+    """Detect missing inter-residue covalent/disulfide bonds (e.g. MDTraj load_pdbx)."""
+    if not _has_valid_coords(shown_xyz):
+        return False
+
+    n_dense = len(counts)
+    stride = np.int64(n_dense + 1)
+    stride_int = int(stride)
+    if len(inter_a) > 0:
+        inter_keys_sorted = np.unique(
+            np.minimum(inter_a, inter_b).astype(np.int64) * stride
+            + np.maximum(inter_a, inter_b).astype(np.int64)
+        )
+    else:
+        inter_keys_sorted = np.empty(0, dtype=np.int64)
+
+    comp_codes: Optional[np.ndarray] = None
+    if isinstance(comp_col, PreEncodedStringColumn) and comp_col.encoded is not None:
+        comp_codes = _encoded_codes_array(comp_col.encoded, atom_count)
+
+    # 1. Missing CYS.SG-CYS.SG disulfide (no HG, 0.01 < d < 0.25 nm, unbonded).
+    has_cys = bool(comp_table_for_check) and any(
+        c.strip().upper() == "CYS" for c in comp_table_for_check
+    )
+    if has_cys:
+        if isinstance(comp_col, PreEncodedStringColumn):
+            cys_lut = np.array(
+                [s.strip().upper() == "CYS" for s in comp_col.table], dtype=bool
+            )
+            if comp_codes is None:
+                cys_atom_idx = (
+                    np.arange(atom_count, dtype=np.intp)
+                    if bool(cys_lut[0])
+                    else np.empty(0, dtype=np.intp)
+                )
+            else:
+                cys_atom_idx = np.flatnonzero(cys_lut[comp_codes])
+        else:
+            cys_atom_idx = np.fromiter(
+                (i for i, s in enumerate(comp_col) if s.strip().upper() == "CYS"),
+                dtype=np.intp,
+            )
+
+        if len(cys_atom_idx) >= 2:
+            sg_by_res: dict[int, list[int]] = {}
+            hg_res: set[int] = set()
+            for ai in cys_atom_idx.tolist():
+                aname = atom_names[ai].strip().upper()
+                if aname == "SG":
+                    sg_by_res.setdefault(int(dense_res[ai]), []).append(ai)
+                elif aname == "HG":
+                    hg_res.add(int(dense_res[ai]))
+            sg_atoms_list: list[int] = []
+            sg_res_list: list[int] = []
+            for res_id, sgs in sg_by_res.items():
+                if res_id not in hg_res:
+                    for ai in sgs:
+                        sg_atoms_list.append(ai)
+                        sg_res_list.append(res_id)
+            if len(sg_atoms_list) >= 2:
+                sg_atoms = np.array(sg_atoms_list, dtype=np.intp)
+                sg_res = np.array(sg_res_list, dtype=np.int64)
+                sg_pts = shown_xyz[sg_atoms].astype(np.float64)
+                sg_finite = np.all(np.isfinite(sg_pts), axis=1)
+                if not bool(np.all(sg_finite)):
+                    sg_pts = sg_pts[sg_finite]
+                    sg_res = sg_res[sg_finite]
+                n_sg = len(sg_pts)
+                if n_sg >= 2:
+                    for i0 in range(0, n_sg, 256):
+                        i1 = min(i0 + 256, n_sg)
+                        diff = sg_pts[i0:i1, None, :] - sg_pts[None, i0:, :]
+                        d2 = np.einsum("ijk,ijk->ij", diff, diff)
+                        rows = np.arange(i0, i1)[:, None]
+                        cols = np.arange(i0, n_sg)[None, :]
+                        mask = (
+                            (cols > rows)
+                            & (sg_res[i0:i1, None] != sg_res[None, i0:])
+                            & (d2 > _MIN_COVALENT_DIST2_NM)
+                            & (d2 < _DISULFIDE_MAX_DIST2_NM)
+                        )
+                        hi_r, hi_c = np.where(mask)
+                        for lr, lc in zip(hi_r.tolist(), hi_c.tolist()):
+                            r1 = int(sg_res[i0 + lr])
+                            r2 = int(sg_res[i0 + lc])
+                            key = (r1 if r1 < r2 else r2) * stride_int + (
+                                r2 if r1 < r2 else r1
+                            )
+                            if not _key_in_sorted(key, inter_keys_sorted):
+                                return True
+
+    # Vectorized shown residue water / standard-polymer flags.
+    has_nucleic_comp = bool(comp_table_for_check) and any(
+        c.strip().upper() in _NUCLEIC_RESNAMES for c in comp_table_for_check
+    )
+    res_is_nucleic: Optional[np.ndarray] = None
+    if isinstance(comp_col, PreEncodedStringColumn):
+        water_lut = np.array(
+            [s.strip().upper() in _WATER_RESNAMES for s in comp_col.table], dtype=bool
+        )
+        std_lut = np.array(
+            [s.strip().upper() in _STD_POLYMER_RESNAMES for s in comp_col.table],
+            dtype=bool,
+        )
+        if comp_codes is None:
+            atom_is_water = np.full(atom_count, bool(water_lut[0]), dtype=bool)
+            atom_is_std = np.full(atom_count, bool(std_lut[0]), dtype=bool)
+        else:
+            atom_is_water = water_lut[comp_codes]
+            atom_is_std = std_lut[comp_codes]
+        if has_nucleic_comp:
+            nuc_lut = np.array(
+                [s.strip().upper() in _NUCLEIC_RESNAMES for s in comp_col.table],
+                dtype=bool,
+            )
+            atom_is_nuc = (
+                np.full(atom_count, bool(nuc_lut[0]), dtype=bool)
+                if comp_codes is None
+                else nuc_lut[comp_codes]
+            )
+            res_is_nucleic = np.zeros(n_dense, dtype=bool)
+            res_is_nucleic[dense_res] = atom_is_nuc
+    else:
+        atom_is_water = np.fromiter(
+            (s.strip().upper() in _WATER_RESNAMES for s in comp_col),
+            dtype=bool,
+            count=atom_count,
+        )
+        atom_is_std = np.fromiter(
+            (s.strip().upper() in _STD_POLYMER_RESNAMES for s in comp_col),
+            dtype=bool,
+            count=atom_count,
+        )
+        if has_nucleic_comp:
+            atom_is_nuc = np.fromiter(
+                (s.strip().upper() in _NUCLEIC_RESNAMES for s in comp_col),
+                dtype=bool,
+                count=atom_count,
+            )
+            res_is_nucleic = np.zeros(n_dense, dtype=bool)
+            res_is_nucleic[dense_res] = atom_is_nuc
+
+    res_is_water = np.zeros(n_dense, dtype=bool)
+    res_is_water[dense_res] = atom_is_water
+    res_is_std = np.zeros(n_dense, dtype=bool)
+    res_is_std[dense_res] = atom_is_std
+
+    has_inter = np.zeros(n_dense, dtype=bool)
+    has_inter[inter_a] = True
+    has_inter[inter_b] = True
+    is_iso_res = (counts >= 2) & ~has_inter & ~res_is_water & ~res_is_std
+
+    atom_is_heavy: Optional[np.ndarray] = None
+
+    def _get_atom_is_heavy() -> np.ndarray:
+        nonlocal atom_is_heavy
+        if atom_is_heavy is None:
+            heavy_lut = np.array(
+                [s not in _NON_HEAVY_COVALENT_ELEMENTS for s in elements_col.table],
+                dtype=bool,
+            )
+            if elements_col.encoded is None:
+                atom_is_heavy = np.full(atom_count, bool(heavy_lut[0]), dtype=bool)
+            else:
+                atom_is_heavy = heavy_lut[
+                    _encoded_codes_array(elements_col.encoded, atom_count)
+                ]
+        return atom_is_heavy
+
+    res_lookup_ready = False
+    res_is_sorted = False
+    res_order: Optional[np.ndarray] = None
+    res_sorted: Optional[np.ndarray] = None
+
+    def _res_atoms(res_id: int) -> np.ndarray:
+        nonlocal res_lookup_ready, res_is_sorted, res_order, res_sorted
+        if not res_lookup_ready:
+            res_is_sorted = atom_count <= 1 or bool(
+                np.all(dense_res[1:] >= dense_res[:-1])
+            )
+            if not res_is_sorted:
+                res_order = np.argsort(dense_res, kind="stable")
+                res_sorted = dense_res[res_order]
+            res_lookup_ready = True
+        if res_is_sorted:
+            lo = int(np.searchsorted(dense_res, res_id, side="left"))
+            hi = int(np.searchsorted(dense_res, res_id, side="right"))
+            return np.arange(lo, hi, dtype=np.intp)
+        assert res_sorted is not None and res_order is not None
+        lo = int(np.searchsorted(res_sorted, res_id, side="left"))
+        hi = int(np.searchsorted(res_sorted, res_id, side="right"))
+        return res_order[lo:hi]
+
+    # 2. Missing consecutive same-chain non-water covalent link + cyclic termini.
+    shown_res = np.flatnonzero(counts > 0)
+    if len(shown_res) >= 2:
+        chain_of_shown = dense_chain[shown_res]
+        if not bool(np.all(chain_of_shown[1:] >= chain_of_shown[:-1])):
+            ch_order = np.argsort(chain_of_shown, kind="stable")
+            shown_res = shown_res[ch_order]
+            chain_of_shown = chain_of_shown[ch_order]
+
+        r_prev = shown_res[:-1]
+        r_next = shown_res[1:]
+        adj_mask = (
+            (chain_of_shown[:-1] == chain_of_shown[1:])
+            & (counts[r_prev] >= 2)
+            & (counts[r_next] >= 2)
+            & ~res_is_water[r_prev]
+            & ~res_is_water[r_next]
+            & ~is_iso_res[r_prev]
+            & ~is_iso_res[r_next]
+        )
+        adj_r1 = r_prev[adj_mask]
+        adj_r2 = r_next[adj_mask]
+        if len(adj_r1) > 0:
+            adj_keys = np.minimum(adj_r1, adj_r2).astype(
+                np.int64
+            ) * stride + np.maximum(adj_r1, adj_r2).astype(np.int64)
+            unbonded = ~_keys_in_sorted(adj_keys, inter_keys_sorted)
+            adj_r1 = adj_r1[unbonded]
+            adj_r2 = adj_r2[unbonded]
+
+        if len(adj_r1) > 0:
+            heavy = _get_atom_is_heavy()
+            for ri1, ri2 in zip(adj_r1.tolist(), adj_r2.tolist()):
+                a1_idx = _res_atoms(ri1)
+                a1_idx = a1_idx[heavy[a1_idx]]
+                if len(a1_idx) == 0:
+                    continue
+                p1 = shown_xyz[a1_idx].astype(np.float64)
+                p1 = p1[np.all(np.isfinite(p1), axis=1)]
+                if len(p1) == 0:
+                    continue
+                a2_idx = _res_atoms(ri2)
+                a2_idx = a2_idx[heavy[a2_idx]]
+                if len(a2_idx) == 0:
+                    continue
+                p2 = shown_xyz[a2_idx].astype(np.float64)
+                p2 = p2[np.all(np.isfinite(p2), axis=1)]
+                if len(p2) == 0:
+                    continue
+                if bool(
+                    np.any(p1.max(axis=0) + _ADJ_COVALENT_MAX_DIST_NM < p2.min(axis=0))
+                    or np.any(
+                        p2.max(axis=0) + _ADJ_COVALENT_MAX_DIST_NM < p1.min(axis=0)
+                    )
+                ):
+                    continue
+                for i0 in range(0, len(p1), 128):
+                    qp = p1[i0 : i0 + 128]
+                    d2 = np.sum((qp[:, None, :] - p2[None, :, :]) ** 2, axis=-1)
+                    if bool(
+                        np.any(
+                            (d2 > _MIN_COVALENT_DIST2_NM)
+                            & (d2 <= _ADJ_COVALENT_MAX_DIST2_NM)
+                        )
+                    ):
+                        return True
+
+        cyclic_cand_mask = (
+            (counts[shown_res] >= 2)
+            & ~res_is_water[shown_res]
+            & (has_inter[shown_res] | res_is_std[shown_res])
+        )
+        if res_is_nucleic is not None:
+            cyclic_cand_mask &= ~res_is_nucleic[shown_res]
+
+        ch_breaks = np.flatnonzero(chain_of_shown[1:] != chain_of_shown[:-1]) + 1
+        ch_starts = np.concatenate(([0], ch_breaks))
+        ch_ends = np.concatenate((ch_breaks, [len(shown_res)]))
+        for s_i, e_i in zip(ch_starts.tolist(), ch_ends.tolist()):
+            if e_i - s_i < 2:
+                continue
+            chain_cands = shown_res[s_i:e_i][cyclic_cand_mask[s_i:e_i]]
+            if len(chain_cands) < 2:
+                continue
+            heavy = _get_atom_is_heavy()
+            rf = -1
+            rf_pos = -1
+            p_n: Optional[np.ndarray] = None
+            for pos, cand_r in enumerate(chain_cands.tolist()):
+                n_idx = [
+                    ai
+                    for ai in _res_atoms(cand_r).tolist()
+                    if heavy[ai] and atom_names[ai].strip().upper() == "N"
+                ]
+                if not n_idx:
+                    continue
+                pts = shown_xyz[n_idx].astype(np.float64)
+                pts = pts[np.all(np.isfinite(pts), axis=1)]
+                if len(pts) > 0:
+                    rf = cand_r
+                    rf_pos = pos
+                    p_n = pts
+                    break
+            if p_n is None:
+                continue
+            rl = -1
+            p_c: Optional[np.ndarray] = None
+            for pos in range(len(chain_cands) - 1, rf_pos, -1):
+                cand_r = int(chain_cands[pos])
+                c_idx = [
+                    ai
+                    for ai in _res_atoms(cand_r).tolist()
+                    if heavy[ai] and atom_names[ai].strip().upper() == "C"
+                ]
+                if not c_idx:
+                    continue
+                pts = shown_xyz[c_idx].astype(np.float64)
+                pts = pts[np.all(np.isfinite(pts), axis=1)]
+                if len(pts) > 0:
+                    rl = cand_r
+                    p_c = pts
+                    break
+            if p_c is None or rf == rl:
+                continue
+            key = (rf if rf < rl else rl) * stride_int + (rl if rf < rl else rf)
+            if _key_in_sorted(key, inter_keys_sorted):
+                continue
+            d2 = np.sum((p_n[:, None, :] - p_c[None, :, :]) ** 2, axis=-1)
+            if bool(
+                np.any(
+                    (d2 > _MIN_COVALENT_DIST2_NM) & (d2 <= _ADJ_COVALENT_MAX_DIST2_NM)
+                )
+            ):
+                return True
+
+    # 3. Isolated non-standard multi-atom residue covalently touching another residue.
+    if bool(np.any(is_iso_res)):
+        heavy = _get_atom_is_heavy()
+        target_idx = np.flatnonzero((~atom_is_water) & heavy)
+        if len(target_idx) > 0:
+            target_xyz = shown_xyz[target_idx]
+            target_finite = np.all(np.isfinite(target_xyz), axis=1)
+            if not bool(np.all(target_finite)):
+                target_idx = target_idx[target_finite]
+                target_xyz = target_xyz[target_finite]
+            if len(target_xyz) > 0:
+                target_res = dense_res[target_idx]
+                if len(target_res) > 1 and not bool(
+                    np.all(target_res[1:] >= target_res[:-1])
+                ):
+                    g_ord = np.argsort(target_res, kind="mergesort")
+                    target_res = target_res[g_ord]
+                    target_xyz = target_xyz[g_ord]
+
+                res_change = np.empty(len(target_res), dtype=bool)
+                res_change[0] = True
+                res_change[1:] = target_res[1:] != target_res[:-1]
+                r_starts = np.flatnonzero(res_change)
+                r_ends = np.empty_like(r_starts)
+                r_ends[:-1] = r_starts[1:]
+                r_ends[-1] = len(target_res)
+                r_ids = target_res[r_starts]
+                r_min = np.minimum.reduceat(target_xyz, r_starts, axis=0).astype(
+                    np.float64
+                )
+                r_max = np.maximum.reduceat(target_xyz, r_starts, axis=0).astype(
+                    np.float64
+                )
+
+                mean_span = (r_max - r_min).mean(axis=0) + 0.40
+                spread = r_max.max(axis=0) - r_min.min(axis=0)
+                axis0 = int(np.argmax(spread / mean_span))
+                axis1 = (axis0 + 1) % 3
+                axis2 = (axis0 + 2) % 3
+
+                order = np.argsort(r_min[:, axis0])
+                sr_min = r_min[order]
+                sr_max = r_max[order]
+                sr_starts = r_starts[order]
+                sr_ends = r_ends[order]
+                sr_ids = r_ids[order]
+                s0_min = np.ascontiguousarray(sr_min[:, axis0])
+                max_w0 = float((sr_max[:, axis0] - sr_min[:, axis0]).max()) + 1e-6
+
+                is_iso_sorted = is_iso_res[sr_ids]
+                iso_pos = np.flatnonzero(is_iso_sorted)
+                if len(iso_pos) > 0:
+                    q_min = sr_min[iso_pos] - _ISO_BBOX_PAD_NM
+                    q_max = sr_max[iso_pos] + _ISO_BBOX_PAD_NM
+                    n_iso = len(iso_pos)
+                    for b0 in range(0, n_iso, 64):
+                        b1 = min(b0 + 64, n_iso)
+                        lo = int(
+                            np.searchsorted(
+                                s0_min,
+                                float(q_min[b0:b1, axis0].min()) - max_w0,
+                                side="left",
+                            )
+                        )
+                        hi = int(
+                            np.searchsorted(
+                                s0_min,
+                                float(q_max[b0:b1, axis0].max()),
+                                side="right",
+                            )
+                        )
+                        if lo >= hi:
+                            continue
+                        t_min = sr_min[lo:hi]
+                        t_max = sr_max[lo:hi]
+                        t_idx = np.arange(lo, hi, dtype=np.intp)[None, :]
+                        q_pos_col = iso_pos[b0:b1, None]
+                        ov = (
+                            (q_min[b0:b1, axis0 : axis0 + 1] <= t_max[None, :, axis0])
+                            & (q_max[b0:b1, axis0 : axis0 + 1] >= t_min[None, :, axis0])
+                            & (q_min[b0:b1, axis1 : axis1 + 1] <= t_max[None, :, axis1])
+                            & (q_max[b0:b1, axis1 : axis1 + 1] >= t_min[None, :, axis1])
+                            & (q_min[b0:b1, axis2 : axis2 + 1] <= t_max[None, :, axis2])
+                            & (q_max[b0:b1, axis2 : axis2 + 1] >= t_min[None, :, axis2])
+                            & (q_pos_col != t_idx)
+                            & ~(is_iso_sorted[lo:hi][None, :] & (t_idx < q_pos_col))
+                        )
+                        if not bool(np.any(ov)):
+                            continue
+                        qi_rel, ti_rel = np.where(ov)
+                        for qr, tr in zip(qi_rel.tolist(), ti_rel.tolist()):
+                            q_i = b0 + qr
+                            qi = int(iso_pos[q_i])
+                            ti = lo + tr
+                            q_pts = target_xyz[sr_starts[qi] : sr_ends[qi]]
+                            t_pts = target_xyz[sr_starts[ti] : sr_ends[ti]]
+                            if len(t_pts) > 32:
+                                t_mask = (
+                                    (t_pts[:, 0] >= q_min[q_i, 0])
+                                    & (t_pts[:, 0] <= q_max[q_i, 0])
+                                    & (t_pts[:, 1] >= q_min[q_i, 1])
+                                    & (t_pts[:, 1] <= q_max[q_i, 1])
+                                    & (t_pts[:, 2] >= q_min[q_i, 2])
+                                    & (t_pts[:, 2] <= q_max[q_i, 2])
+                                )
+                                if not bool(np.any(t_mask)):
+                                    continue
+                                t_pts = t_pts[t_mask]
+                            if len(q_pts) > 32:
+                                t_lo = sr_min[ti] - _ISO_BBOX_PAD_NM
+                                t_hi = sr_max[ti] + _ISO_BBOX_PAD_NM
+                                q_mask = (
+                                    (q_pts[:, 0] >= t_lo[0])
+                                    & (q_pts[:, 0] <= t_hi[0])
+                                    & (q_pts[:, 1] >= t_lo[1])
+                                    & (q_pts[:, 1] <= t_hi[1])
+                                    & (q_pts[:, 2] >= t_lo[2])
+                                    & (q_pts[:, 2] <= t_hi[2])
+                                )
+                                if not bool(np.any(q_mask)):
+                                    continue
+                                q_pts = q_pts[q_mask]
+                            q64 = q_pts.astype(np.float64)
+                            t64 = t_pts.astype(np.float64)
+                            for i0 in range(0, len(q64), 128):
+                                qp = q64[i0 : i0 + 128]
+                                d2 = np.sum(
+                                    (qp[:, None, :] - t64[None, :, :]) ** 2, axis=-1
+                                )
+                                if bool(
+                                    np.any(
+                                        (d2 > _MIN_COVALENT_DIST2_NM)
+                                        & (d2 <= _ISO_COVALENT_MAX_DIST2_NM)
+                                    )
+                                ):
+                                    return True
+
+    return False
+
+
 def _pack_mdtraj_topology(
-    topology: Any, atom_map: AtomIndexMap, *, b_factors: Optional[np.ndarray]
+    topology: Any,
+    atom_map: AtomIndexMap,
+    *,
+    b_factors: Optional[np.ndarray],
+    xyz0_nm: Optional[np.ndarray] = None,
+    box0_nm: Optional[np.ndarray] = None,
 ) -> InlineFile:
+    xyz0_arr: Optional[np.ndarray] = None
+    if xyz0_nm is not None:
+        arr = np.asarray(xyz0_nm)
+        if arr.ndim == 2 and arr.shape[1] == 3 and arr.shape[0] > 0:
+            xyz0_arr = arr
+
     raw_atoms = getattr(topology, "_atoms", None)
     all_atoms = (
         raw_atoms
@@ -329,85 +1237,118 @@ def _pack_mdtraj_topology(
     comp_col: Any = None
     chain_col: Any = None
     comp_table_for_check: Optional[list[str]] = None
+    res_chain_idx_for_check: Optional[np.ndarray] = None
 
     if use_res_level:
         assert residues is not None and chains is not None
         n_res = len(residues)
-        res_seqs = np.fromiter(map(_AG_RESSEQ, residues), dtype=np.int64, count=n_res)
-        res_comp_table, res_comp_enc = _encode_string_column(
-            list(map(_AG_NAME, residues)), n_res, default="UNL"
-        )
-
-        chain_explicit = [
-            (getattr(c, "chain_id", None) or "").replace("\x00", "").strip()
-            for c in chains
-        ]
-        res_chain_idx = np.fromiter(
-            map(_AG_RES_CHAIN_IDX, residues), dtype=np.intp, count=n_res
-        )
-        res_segids = [
-            (seg or "").replace("\x00", "").strip()
-            for seg in map(_AG_RES_SEGID, residues)
-        ]
-        used_segids = {s for s in res_segids if s}
-        has_any_segid = bool(used_segids)
-
-        if all(chain_explicit):
-            if len(chain_explicit) == 1:
-                res_ch_table: Optional[list[str]] = [chain_explicit[0]]
-                res_ch_enc: Any = None
-            else:
-                ch_u = sorted(set(chain_explicit))
-                if len(ch_u) == 1:
-                    res_ch_table, res_ch_enc = ch_u, None
-                else:
-                    cu_idx = {s: i for i, s in enumerate(ch_u)}
-                    ch_dt = _uint_code_dtype(len(ch_u))
-                    c_lut = np.array(
-                        [cu_idx[s] for s in chain_explicit], dtype=_NP_DTYPES[ch_dt]
-                    )
-                    res_ch_table, res_ch_enc = ch_u, (ch_dt, c_lut[res_chain_idx])
-        elif any(chain_explicit) or has_any_segid:
-            chain_fallback = _fill_chain_fallbacks(chain_explicit, used_segids)
-            if has_any_segid:
-                res_ch_strs = [
-                    chain_explicit[ci] or seg or chain_fallback[ci]
-                    for ci, seg in zip(res_chain_idx.tolist(), res_segids)
-                ]
-                res_ch_table, res_ch_enc = _encode_string_column(
-                    res_ch_strs, n_res, default=""
-                )
-            else:
-                ch_u = sorted(set(chain_fallback))
-                if len(ch_u) == 1:
-                    res_ch_table, res_ch_enc = ch_u, None
-                else:
-                    cu_idx = {s: i for i, s in enumerate(ch_u)}
-                    ch_dt = _uint_code_dtype(len(ch_u))
-                    c_lut = np.array(
-                        [cu_idx[s] for s in chain_fallback], dtype=_NP_DTYPES[ch_dt]
-                    )
-                    res_ch_table, res_ch_enc = ch_u, (ch_dt, c_lut[res_chain_idx])
-            if res_ch_table == [""]:
-                res_ch_table, res_ch_enc = None, None
-        elif len(chains) > 1:
-            gen_labels = [_chain_label(i) for i in range(len(chains))]
-            ch_u = sorted(set(gen_labels))
-            cu_idx = {s: i for i, s in enumerate(ch_u)}
-            ch_dt = _uint_code_dtype(len(ch_u))
-            c_lut = np.array([cu_idx[s] for s in gen_labels], dtype=_NP_DTYPES[ch_dt])
-            res_ch_table, res_ch_enc = ch_u, (ch_dt, c_lut[res_chain_idx])
+        n_chains = len(chains)
+        try:
+            res_own_idx = np.fromiter(
+                map(_AG_INDEX, residues), dtype=np.intp, count=n_res
+            )
+            chain_own_idx = np.fromiter(
+                map(_AG_INDEX, chains), dtype=np.intp, count=n_chains
+            )
+            res_chain_idx = np.fromiter(
+                map(_AG_RES_CHAIN_IDX, residues), dtype=np.intp, count=n_res
+            )
+            residue_indices = np.fromiter(
+                map(_AG_RES_INDEX, atoms), dtype=np.int64, count=atom_count
+            )
+        except (TypeError, ValueError):
+            use_res_level = False
         else:
-            res_ch_table, res_ch_enc = None, None
+            res_aligned = int(res_own_idx[0]) == 0 and (
+                n_res == 1 or bool(np.all(res_own_idx[1:] - res_own_idx[:-1] == 1))
+            )
+            chains_aligned = int(chain_own_idx[0]) == 0 and (
+                n_chains == 1
+                or bool(np.all(chain_own_idx[1:] - chain_own_idx[:-1] == 1))
+            )
+            if not (
+                res_aligned
+                and chains_aligned
+                and int(res_chain_idx.min()) >= 0
+                and int(res_chain_idx.max()) < n_chains
+                and atom_count > 0
+                and int(residue_indices.min()) >= 0
+                and int(residue_indices.max()) < n_res
+                and residues[int(residue_indices[0])] is atoms[0].residue
+                and residues[int(residue_indices[-1])] is atoms[-1].residue
+            ):
+                use_res_level = False
 
-        residue_indices = np.fromiter(
-            map(_AG_RES_INDEX, atoms), dtype=np.int64, count=atom_count
-        )
-        if (
-            atom_count > 0
-            and int(residue_indices.min()) >= 0
-            and int(residue_indices.max()) < n_res
-        ):
+        if use_res_level:
+            res_seqs = np.fromiter(
+                map(_AG_RESSEQ, residues), dtype=np.int64, count=n_res
+            )
+            res_comp_table, res_comp_enc = _encode_string_column(
+                list(map(_AG_NAME, residues)), n_res, default="UNL"
+            )
+
+            chain_explicit = [
+                (getattr(c, "chain_id", None) or "").replace("\x00", "").strip()
+                for c in chains
+            ]
+            res_segids = [
+                (seg or "").replace("\x00", "").strip()
+                for seg in map(_AG_RES_SEGID, residues)
+            ]
+            used_segids = {s for s in res_segids if s}
+            has_any_segid = bool(used_segids)
+
+            if all(chain_explicit):
+                if len(chain_explicit) == 1:
+                    res_ch_table: Optional[list[str]] = [chain_explicit[0]]
+                    res_ch_enc: Any = None
+                else:
+                    ch_u = sorted(set(chain_explicit))
+                    if len(ch_u) == 1:
+                        res_ch_table, res_ch_enc = ch_u, None
+                    else:
+                        cu_idx = {s: i for i, s in enumerate(ch_u)}
+                        ch_dt = _uint_code_dtype(len(ch_u))
+                        c_lut = np.array(
+                            [cu_idx[s] for s in chain_explicit], dtype=_NP_DTYPES[ch_dt]
+                        )
+                        res_ch_table, res_ch_enc = ch_u, (ch_dt, c_lut[res_chain_idx])
+            elif any(chain_explicit) or has_any_segid:
+                chain_fallback = _fill_chain_fallbacks(chain_explicit, used_segids)
+                if has_any_segid:
+                    res_ch_strs = [
+                        chain_explicit[ci] or seg or chain_fallback[ci]
+                        for ci, seg in zip(res_chain_idx.tolist(), res_segids)
+                    ]
+                    res_ch_table, res_ch_enc = _encode_string_column(
+                        res_ch_strs, n_res, default=""
+                    )
+                else:
+                    ch_u = sorted(set(chain_fallback))
+                    if len(ch_u) == 1:
+                        res_ch_table, res_ch_enc = ch_u, None
+                    else:
+                        cu_idx = {s: i for i, s in enumerate(ch_u)}
+                        ch_dt = _uint_code_dtype(len(ch_u))
+                        c_lut = np.array(
+                            [cu_idx[s] for s in chain_fallback], dtype=_NP_DTYPES[ch_dt]
+                        )
+                        res_ch_table, res_ch_enc = ch_u, (ch_dt, c_lut[res_chain_idx])
+                if res_ch_table == [""]:
+                    res_ch_table, res_ch_enc = None, None
+            elif len(chains) > 1:
+                gen_labels = [_chain_label(i) for i in range(len(chains))]
+                ch_u = sorted(set(gen_labels))
+                cu_idx = {s: i for i, s in enumerate(ch_u)}
+                ch_dt = _uint_code_dtype(len(ch_u))
+                c_lut = np.array(
+                    [cu_idx[s] for s in gen_labels], dtype=_NP_DTYPES[ch_dt]
+                )
+                res_ch_table, res_ch_enc = ch_u, (ch_dt, c_lut[res_chain_idx])
+            else:
+                res_ch_table, res_ch_enc = None, None
+
+            res_chain_idx_for_check = res_chain_idx
             seq_ids = res_seqs[residue_indices]
             if res_comp_enc is None:
                 comp_col = PreEncodedStringColumn(res_comp_table, None)
@@ -424,8 +1365,6 @@ def _pack_mdtraj_topology(
                 chain_col = _remap_present_codes(res_ch_table, rc_ch[residue_indices])
                 if chain_col.table == [""]:
                     chain_col = None
-        else:
-            use_res_level = False
 
     if not use_res_level:
         comp_names = [a.residue.name for a in atoms]
@@ -437,10 +1376,24 @@ def _pack_mdtraj_topology(
         residue_indices = np.fromiter(
             (int(a.residue.index) for a in atoms), dtype=np.int64, count=atom_count
         )
+        all_chains = list(topology.chains)
+        chain_pos_by_id = {id(c): idx for idx, c in enumerate(all_chains)}
         raw_chain_explicit = [
             (getattr(c, "chain_id", None) or "").replace("\x00", "").strip()
-            for c in topology.chains
+            for c in all_chains
         ]
+
+        def _chain_pos(chain_obj: Any) -> int:
+            pos = chain_pos_by_id.get(id(chain_obj))
+            if pos is not None:
+                return pos
+            idx = int(getattr(chain_obj, "index", 0))
+            if 0 <= idx < len(all_chains):
+                return idx
+            raise ValueError(
+                f"Chain index {idx} out of range for topology with {len(all_chains)} chains."
+            )
+
         atom_segs = [
             (
                 getattr(a, "segment_id", None)
@@ -455,13 +1408,13 @@ def _pack_mdtraj_topology(
         if any(raw_chain_explicit) or used_seg:
             fallbacks = _fill_chain_fallbacks(raw_chain_explicit, used_seg)
             chain_col = [
-                raw_chain_explicit[int(a.residue.chain.index)]
+                raw_chain_explicit[_chain_pos(a.residue.chain)]
                 or seg
-                or fallbacks[int(a.residue.chain.index)]
+                or fallbacks[_chain_pos(a.residue.chain)]
                 for a, seg in zip(atoms, atom_segs)
             ]
-        elif topology.n_chains > 1:
-            chain_col = [_chain_label(int(a.residue.chain.index)) for a in atoms]
+        elif len(all_chains) > 1:
+            chain_col = [_chain_label(_chain_pos(a.residue.chain)) for a in atoms]
         else:
             chain_col = None
 
@@ -471,9 +1424,72 @@ def _pack_mdtraj_topology(
     raw_bonds = getattr(topology, "_bonds", ())
     if raw_bonds:
         nb = len(raw_bonds)
-        pa = np.fromiter((b[0].index for b in raw_bonds), dtype=np.int64, count=nb)
-        pb = np.fromiter((b[1].index for b in raw_bonds), dtype=np.int64, count=nb)
+        n_total_atoms = min(len(all_atoms), atom_map.total_atoms)
+        try:
+            pa = np.fromiter((b[0].index for b in raw_bonds), dtype=np.int64, count=nb)
+            pb = np.fromiter((b[1].index for b in raw_bonds), dtype=np.int64, count=nb)
+            bonds_aligned = (
+                n_total_atoms > 0
+                and int(pa.min()) >= 0
+                and int(pb.min()) >= 0
+                and int(pa.max()) < n_total_atoms
+                and int(pb.max()) < n_total_atoms
+                and all_atoms[int(pa[0])] is raw_bonds[0][0]
+                and all_atoms[int(pb[0])] is raw_bonds[0][1]
+                and all_atoms[int(pa[-1])] is raw_bonds[-1][0]
+                and all_atoms[int(pb[-1])] is raw_bonds[-1][1]
+            )
+        except (TypeError, ValueError):
+            bonds_aligned = False
+        if not bonds_aligned:
+            atom_pos_by_id = {
+                id(a): idx for idx, a in enumerate(all_atoms[:n_total_atoms])
+            }
+            remapped_a: list[int] = []
+            remapped_b: list[int] = []
+            for b in raw_bonds:
+                ia = atom_pos_by_id.get(id(b[0]))
+                ib = atom_pos_by_id.get(id(b[1]))
+                if ia is None or ib is None:
+                    raise ValueError(
+                        f"Topology bond references an atom outside the trajectory's {n_total_atoms} atoms."
+                    )
+                remapped_a.append(ia)
+                remapped_b.append(ib)
+            pa = np.asarray(remapped_a, dtype=np.int64)
+            pb = np.asarray(remapped_b, dtype=np.int64)
 
+        if xyz0_arr is not None and len(all_atoms) > 0:
+            all_res_idx = (
+                residue_indices
+                if atom_map.is_full
+                else np.fromiter(
+                    map(_AG_RES_INDEX, all_atoms), dtype=np.int64, count=len(all_atoms)
+                )
+            )
+            drop_indices = _filter_mdtraj_standard_bonds(
+                raw_bonds, pa, pb, all_res_idx, xyz0_arr, box0_nm
+            )
+            if drop_indices is not None:
+                if len(drop_indices) == nb:
+                    raw_bonds = ()
+                elif len(drop_indices) <= 64:
+                    pa = np.delete(pa, drop_indices)
+                    pb = np.delete(pb, drop_indices)
+                    filtered_bonds = list(raw_bonds)
+                    for idx in reversed(drop_indices):
+                        del filtered_bonds[idx]
+                    raw_bonds = filtered_bonds
+                    nb = len(raw_bonds)
+                else:
+                    keep_mask = np.ones(nb, dtype=bool)
+                    keep_mask[drop_indices] = False
+                    pa = pa[keep_mask]
+                    pb = pb[keep_mask]
+                    raw_bonds = list(itertools.compress(raw_bonds, keep_mask.tolist()))
+                    nb = len(raw_bonds)
+
+    if raw_bonds:
         if atom_map.is_full:
             orders = _extract_mdtraj_orders(raw_bonds)
             bonds, bond_orders = atom_map.remap_bonds(
@@ -558,6 +1574,9 @@ def _pack_mdtraj_topology(
                                 bonds_complete = False
                                 break
 
+            inter_a: Optional[np.ndarray] = None
+            inter_b: Optional[np.ndarray] = None
+
             # 3. Missing inter-residue nucleic O3'-P bonds in same chain.
             if bonds_complete is None:
                 has_nucleic = bool(comp_table_for_check) and any(
@@ -592,6 +1611,51 @@ def _pack_mdtraj_topology(
                             if pair not in inter_set:
                                 bonds_complete = False
                                 break
+
+            # 4. Missing covalent/disulfide inter-residue bonds (e.g. MDTraj load_pdbx).
+            if bonds_complete is None and xyz0_arr is not None:
+                if atom_map.indices is None:
+                    shown_xyz = (
+                        xyz0_arr
+                        if xyz0_arr.shape[0] == atom_count
+                        else xyz0_arr[:atom_count]
+                    )
+                elif int(atom_map.indices.max()) < xyz0_arr.shape[0]:
+                    shown_xyz = xyz0_arr[atom_map.indices]
+                else:
+                    shown_xyz = np.empty((0, 3), dtype=xyz0_arr.dtype)
+
+                if len(shown_xyz) == atom_count:
+                    if inter_a is None or inter_b is None:
+                        inter_mask = ~same_res
+                        inter_a = ra[inter_mask]
+                        inter_b = rb[inter_mask]
+                    if (
+                        dense_res is residue_indices
+                        and res_chain_idx_for_check is not None
+                    ):
+                        dense_chain = res_chain_idx_for_check[: len(counts)]
+                    else:
+                        dense_chain = np.full(len(counts), -1, dtype=np.intp)
+                        dense_chain[dense_res] = np.fromiter(
+                            (a.residue.chain.index for a in atoms),
+                            dtype=np.intp,
+                            count=atom_count,
+                        )
+                    if _has_missing_covalent_bonds(
+                        atom_count=atom_count,
+                        atom_names=atom_names,
+                        elements_col=elements_col,
+                        comp_col=comp_col,
+                        comp_table_for_check=comp_table_for_check,
+                        dense_res=dense_res,
+                        counts=counts,
+                        dense_chain=dense_chain,
+                        inter_a=inter_a,
+                        inter_b=inter_b,
+                        shown_xyz=shown_xyz,
+                    ):
+                        bonds_complete = False
 
     return pack_topology(
         atom_count=atom_count,
@@ -693,7 +1757,23 @@ def from_mdtraj(
         int(trajectory.n_frames), s_start, s_stop, s_step
     )
     atom_map = AtomIndexMap(shown_idx, total_atoms)
-    model = _pack_mdtraj_topology(trajectory.topology, atom_map, b_factors=checked_bfac)
+    xyz0_nm = (
+        trajectory.xyz[frame_indices[0]]
+        if len(frame_indices) > 0 and trajectory.xyz is not None
+        else None
+    )
+    box0_nm = (
+        trajectory.unitcell_vectors[frame_indices[0]]
+        if len(frame_indices) > 0 and trajectory.unitcell_vectors is not None
+        else None
+    )
+    model = _pack_mdtraj_topology(
+        trajectory.topology,
+        atom_map,
+        b_factors=checked_bfac,
+        xyz0_nm=xyz0_nm,
+        box0_nm=box0_nm,
+    )
     frames_source = ArrayFrames(
         trajectory.xyz,
         atom_indices=atom_map.indices,

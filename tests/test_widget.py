@@ -1461,3 +1461,1263 @@ def test_scene_rejects_masked_array_selections():
         with pytest.raises(TypeError):
             view.focus(bad_sel)
     view.close()
+
+
+def _build_synthetic_dcd(
+    frames_xyz: list[list[tuple[float, float, float]]],
+    *,
+    endian: str = "<",
+    namnf: int = 0,
+    extra_block: bool = False,
+    four_dims: bool = False,
+    header_nset: int | None = None,
+) -> bytes:
+    import struct
+
+    n_frames = len(frames_xyz)
+    n_atoms = len(frames_xyz[0])
+    nset = n_frames if header_nset is None else header_nset
+    hdr = bytearray(92)
+    struct.pack_into(f"{endian}i", hdr, 0, 84)
+    hdr[4:8] = b"CORD"
+    struct.pack_into(f"{endian}i", hdr, 8, nset)
+    struct.pack_into(f"{endian}i", hdr, 16, 1)
+    struct.pack_into(f"{endian}i", hdr, 40, namnf)
+    struct.pack_into(f"{endian}f", hdr, 44, 1.0)
+    struct.pack_into(f"{endian}i", hdr, 48, 1 if extra_block else 0)
+    struct.pack_into(f"{endian}i", hdr, 52, 1 if four_dims else 0)
+    struct.pack_into(f"{endian}i", hdr, 84, 24)  # CHARMM version flag
+    struct.pack_into(f"{endian}i", hdr, 88, 84)
+
+    title = b"REMARK synthetic test DCD".ljust(80, b" ")
+    title_block = (
+        struct.pack(f"{endian}ii", 84, 1) + title + struct.pack(f"{endian}i", 84)
+    )
+    natom_block = struct.pack(f"{endian}iii", 4, n_atoms, 4)
+
+    out = bytearray(hdr)
+    out.extend(title_block)
+    out.extend(natom_block)
+    for frame in frames_xyz:
+        if extra_block:
+            cell = struct.pack(f"{endian}6d", 10.0, 0.0, 10.0, 0.0, 0.0, 10.0)
+            out.extend(
+                struct.pack(f"{endian}i", 48) + cell + struct.pack(f"{endian}i", 48)
+            )
+        for axis in range(3):
+            vals = struct.pack(f"{endian}{n_atoms}f", *(atom[axis] for atom in frame))
+            out.extend(
+                struct.pack(f"{endian}i", n_atoms * 4)
+                + vals
+                + struct.pack(f"{endian}i", n_atoms * 4)
+            )
+        if four_dims:
+            w = struct.pack(f"{endian}{n_atoms}f", *([0.0] * n_atoms))
+            out.extend(
+                struct.pack(f"{endian}i", n_atoms * 4)
+                + w
+                + struct.pack(f"{endian}i", n_atoms * 4)
+            )
+    return bytes(out)
+
+
+def _build_synthetic_trr_record(
+    coords_nm: list[tuple[float, float, float]] | None,
+    *,
+    natoms: int,
+    endian: str = ">",
+    double_precision: bool = False,
+    has_velocities: bool = False,
+    version: bytes = b"GMX_trn_file",
+) -> bytes:
+    import struct
+
+    fsize = 8 if double_precision else 4
+    fcode = "d" if double_precision else "f"
+    box_size = 9 * fsize
+    x_size = natoms * 3 * fsize if coords_nm is not None else 0
+    v_size = natoms * 3 * fsize if has_velocities else 0
+    v_pad = (len(version) + 3) & ~3
+    buf = bytearray()
+    buf.extend(struct.pack(f"{endian}iii", 1993, len(version) + 1, len(version)))
+    buf.extend(version.ljust(v_pad, b"\x00"))
+    buf.extend(
+        struct.pack(
+            f"{endian}13i",
+            0,  # ir_size
+            0,  # e_size
+            box_size,
+            0,  # vir_size
+            0,  # pres_size
+            0,  # top_size
+            0,  # sym_size
+            x_size,
+            v_size,
+            0,  # force_size
+            natoms,
+            0,  # step
+            0,  # nre
+        )
+    )
+    buf.extend(struct.pack(f"{endian}2{fcode}", 0.0, 0.0))  # time, lambda
+    buf.extend(
+        struct.pack(f"{endian}9{fcode}", 2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0)
+    )
+    if coords_nm is not None:
+        flat = [c for atom in coords_nm for c in atom]
+        buf.extend(struct.pack(f"{endian}{len(flat)}{fcode}", *flat))
+    if has_velocities:
+        buf.extend(b"\x00" * v_size)
+    return bytes(buf)
+
+
+def _build_synthetic_netcdf_v3(
+    frames_xyz: list[list[tuple[float, float, float]]],
+    *,
+    version: int = 2,
+    double_precision: bool = True,
+    scale_factor: float | None = None,
+    add_offset: float | None = None,
+) -> bytes:
+    import struct
+
+    def nc_str(name: str) -> bytes:
+        raw = name.encode("ascii")
+        pad = (-len(raw)) & 3
+        return struct.pack(">I", len(raw)) + raw + (b"\x00" * pad)
+
+    n_frames = len(frames_xyz)
+    n_atoms = len(frames_xyz[0])
+    vtype = 6 if double_precision else 5
+    fcode = "d" if double_precision else "f"
+    elem_bytes = 8 if double_precision else 4
+    vsize = n_atoms * 3 * elem_bytes
+
+    attrs: list[tuple[str, float]] = []
+    if scale_factor is not None:
+        attrs.append(("scale_factor", scale_factor))
+    if add_offset is not None:
+        attrs.append(("add_offset", add_offset))
+
+    hdr = bytearray()
+    hdr.extend(b"CDF" + bytes([version]))
+    hdr.extend(struct.pack(">I", n_frames))
+    # Dimension list: frame=0 (unlimited), atom=n_atoms, spatial=3
+    hdr.extend(struct.pack(">II", 10, 3))
+    hdr.extend(nc_str("frame") + struct.pack(">I", 0))
+    hdr.extend(nc_str("atom") + struct.pack(">I", n_atoms))
+    hdr.extend(nc_str("spatial") + struct.pack(">I", 3))
+    # Global attributes: ABSENT
+    hdr.extend(struct.pack(">II", 0, 0))
+    # Variable list: 1 variable ("coordinates")
+    hdr.extend(struct.pack(">II", 11, 1))
+    hdr.extend(nc_str("coordinates"))
+    hdr.extend(struct.pack(">IIII", 3, 0, 1, 2))
+    if attrs:
+        hdr.extend(struct.pack(">II", 12, len(attrs)))
+        for aname, aval in attrs:
+            hdr.extend(nc_str(aname))
+            hdr.extend(struct.pack(">IId", 6, 1, aval))
+    else:
+        hdr.extend(struct.pack(">II", 0, 0))
+    hdr.extend(struct.pack(">II", vtype, vsize))
+    offset_pos = len(hdr)
+    hdr.extend(b"\x00" * (8 if version == 2 else 4))
+    data_offset = len(hdr)
+    if version == 2:
+        struct.pack_into(">Q", hdr, offset_pos, data_offset)
+    else:
+        struct.pack_into(">I", hdr, offset_pos, data_offset)
+
+    for frame in frames_xyz:
+        flat = [c for atom in frame for c in atom]
+        hdr.extend(struct.pack(f">{len(flat)}{fcode}", *flat))
+    return bytes(hdr)
+
+
+def _build_synthetic_xtc_uncompressed(
+    frames_nm: list[list[tuple[float, float, float]]], *, magic: int = 1995
+) -> bytes:
+    import struct
+
+    out = bytearray()
+    for step, frame in enumerate(frames_nm):
+        n = len(frame)
+        hdr = bytearray(56)
+        struct.pack_into(">iiif", hdr, 0, magic, n, step, float(step))
+        struct.pack_into(">9f", hdr, 16, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0)
+        struct.pack_into(">i", hdr, 52, n)
+        out.extend(hdr)
+        for x, y, z in frame:
+            out.extend(struct.pack(">3f", x, y, z))
+    return bytes(out)
+
+
+def test_python_streamers_all_five_formats(tmp_path, monkeypatch):
+    import struct
+
+    np = pytest.importorskip("numpy")
+    mda = pytest.importorskip("MDAnalysis")
+    df = pytest.importorskip("MDAnalysisTests.datafiles")
+
+    from anymol import _streamers
+
+    _streamers.clear_index_cache()
+
+    # 1. XTC: real GROMACS magic 1995 file via MolView HTTP + comm + synthetic magic 2023.
+    u_xtc = mda.Universe(df.GRO, df.XTC)
+    xtc_view = MolView(df.GRO, trajectory=df.XTC)
+    try:
+        assert xtc_view._source["kind"] == "coordinates"
+        assert "url" in xtc_view._source["model"]
+        assert xtc_view._source["frames_url"] is not None
+        assert xtc_view.frame_count == len(u_xtc.trajectory)
+        assert xtc_view._source["atom_count"] == u_xtc.atoms.n_atoms
+
+        raw_xtc_file = pathlib.Path(df.XTC).read_bytes()
+        frame0_bytecnt = struct.unpack_from(">I", raw_xtc_file, 88)[0]
+        frame0_len = 92 + ((frame0_bytecnt + 3) & ~3)
+        expected_frame0 = raw_xtc_file[:frame0_len]
+
+        status, headers, body = _loopback_request(f"{xtc_view._source['frames_url']}/0")
+        assert status == 200
+        assert headers.get("x-anymol-frame") == "1"
+        assert headers.get("x-anymol-encoding") == "xtc"
+        assert body == expected_frame0
+
+        comm_replies = []
+        xtc_view.send = lambda msg, buffers=None: comm_replies.append((msg, buffers))
+        xtc_view._handle_trajectory_message(
+            xtc_view,
+            {"type": "trajectory_frame_request", "request_id": "req-0", "frame": 0},
+            [],
+        )
+        assert len(comm_replies) == 1
+        msg, bufs = comm_replies[0]
+        assert msg == {
+            "type": "trajectory_frame",
+            "frame": 0,
+            "request_id": "req-0",
+            "atom_count": u_xtc.atoms.n_atoms,
+            "encoding": "xtc",
+        }
+        assert bytes(bufs[0]) == expected_frame0
+
+        # Re-header real compressed frame 0 as GROMACS 2023+ (magic 2023, 64-bit bytecnt).
+        frame0_2023 = (
+            struct.pack(">i", 2023)
+            + expected_frame0[4:88]
+            + struct.pack(">Q", frame0_bytecnt)
+            + expected_frame0[92:]
+        )
+        xtc_2023_path = tmp_path / "magic2023.xtc"
+        xtc_2023_path.write_bytes(frame0_2023 * 2)
+        s2023 = _streamers.open_trajectory_streamer(xtc_2023_path, "xtc")
+        assert s2023 is not None
+        try:
+            assert s2023.atom_count == u_xtc.atoms.n_atoms
+            assert s2023.frame_count == 2
+            hdr0, data0 = s2023.read_wire_frame(0)
+            hdr1, data1 = s2023.read_wire_frame(1)
+            assert hdr0 == {"X-Anymol-Encoding": "xtc"}
+            assert hdr1 == {"X-Anymol-Encoding": "xtc"}
+            assert data0 == frame0_2023
+            assert data1 == frame0_2023
+        finally:
+            s2023.close()
+    finally:
+        xtc_view.close()
+
+    # 2. DCD: real truncated-header adk_dims.dcd (NSET=500 vs 98 actual frames),
+    #    big-endian + extra_block + four_dims, and NAMNF > 0 fallback.
+    u_dcd = mda.Universe(df.PSF, df.DCD)
+    dcd_view = MolView(df.PSF, trajectory=df.DCD)
+    try:
+        assert dcd_view._source["kind"] == "coordinates"
+        assert dcd_view.frame_count == len(u_dcd.trajectory) == 98
+        assert dcd_view._source["atom_count"] == u_dcd.atoms.n_atoms
+        for idx in (0, 49, 97):
+            status, headers, body = _loopback_request(
+                f"{dcd_view._source['frames_url']}/{idx}"
+            )
+            assert status == 200
+            assert headers.get("x-anymol-frame") == "1"
+            assert "x-anymol-encoding" not in headers
+            got = np.frombuffer(body, dtype="<f4").reshape(3, u_dcd.atoms.n_atoms)
+            u_dcd.trajectory[idx]
+            np.testing.assert_allclose(got, u_dcd.atoms.positions.T, rtol=0, atol=1e-5)
+    finally:
+        dcd_view.close()
+
+    be_frames = [
+        [(1.25, 2.5, 3.75), (-4.0, 5.5, 6.25)],
+        [(7.0, 8.25, 9.5), (10.5, -11.25, 12.0)],
+    ]
+    be_dcd = tmp_path / "be_4d.dcd"
+    be_dcd.write_bytes(
+        _build_synthetic_dcd(
+            be_frames, endian=">", extra_block=True, four_dims=True, header_nset=999
+        )
+    )
+    be_s = _streamers.open_trajectory_streamer(be_dcd, "dcd")
+    assert be_s is not None
+    try:
+        assert be_s.atom_count == 2 and be_s.frame_count == 2
+        _, payload1 = be_s.read_wire_frame(1)
+        got1 = np.frombuffer(payload1, dtype="<f4").reshape(3, 2)
+        np.testing.assert_allclose(
+            got1, np.array(be_frames[1], dtype=np.float32).T, rtol=0, atol=1e-6
+        )
+    finally:
+        be_s.close()
+
+    fixed_dcd = tmp_path / "fixed.dcd"
+    fixed_dcd.write_bytes(_build_synthetic_dcd(be_frames, namnf=1))
+    assert _streamers.open_trajectory_streamer(fixed_dcd, "dcd") is None
+    fixed_view = MolView(df.PSF, trajectory=fixed_dcd)
+    try:
+        assert fixed_view._source["kind"] == "native"
+    finally:
+        fixed_view.close()
+
+    # 3. TRR: real adk_oplsaa.trr (NumPy + stdlib fallback), uniform double/LE,
+    #    and mixed-frequency <= 64 and > 64 lazy fallback.
+    u_trr = mda.Universe(df.TPR, df.TRR)
+    trr_s = _streamers.open_trajectory_streamer(df.TRR, "trr")
+    assert trr_s is not None
+    try:
+        assert trr_s.atom_count == u_trr.atoms.n_atoms
+        assert trr_s.frame_count == len(u_trr.trajectory)
+        for idx in (0, len(u_trr.trajectory) - 1):
+            u_trr.trajectory[idx]
+            expected = u_trr.atoms.positions.T
+            _, np_bytes = trr_s.read_wire_frame(idx)
+            np.testing.assert_allclose(
+                np.frombuffer(np_bytes, dtype="<f4").reshape(3, trr_s.atom_count),
+                expected,
+                rtol=0,
+                atol=1e-4,
+            )
+            with monkeypatch.context() as mp:
+                mp.setitem(sys.modules, "numpy", None)
+                _, py_bytes = trr_s.read_wire_frame(idx)
+            np.testing.assert_allclose(
+                np.frombuffer(py_bytes, dtype="<f4").reshape(3, trr_s.atom_count),
+                expected,
+                rtol=0,
+                atol=1e-4,
+            )
+    finally:
+        trr_s.close()
+
+    # Mixed-frequency <= 64 frames: frame 1 is velocity-only (coord_size=0).
+    mixed_small = tmp_path / "mixed_small.trr"
+    mixed_small.write_bytes(
+        _build_synthetic_trr_record(
+            [(0.1, 0.2, 0.3), (0.4, 0.5, 0.6)], natoms=2, double_precision=True
+        )
+        + _build_synthetic_trr_record(
+            None, natoms=2, double_precision=True, has_velocities=True
+        )
+        + _build_synthetic_trr_record(
+            [(1.1, 1.2, 1.3), (1.4, 1.5, 1.6)], natoms=2, double_precision=True
+        )
+    )
+    ms = _streamers.open_trajectory_streamer(mixed_small, "trr")
+    assert ms is not None
+    try:
+        assert ms.atom_count == 2 and ms.frame_count == 2
+        _, b1 = ms.read_wire_frame(1)
+        np.testing.assert_allclose(
+            np.frombuffer(b1, dtype="<f4").reshape(3, 2),
+            np.array([[11.0, 14.0], [12.0, 15.0], [13.0, 16.0]], dtype=np.float32),
+            rtol=0,
+            atol=1e-4,
+        )
+    finally:
+        ms.close()
+
+    # Mixed-frequency > 64 frames: identical stride on all 70 records, but record 17
+    # is velocity-only (coord_size=0, v_size=x_size) -> exact frame_count=69 at open().
+    records = []
+    for k in range(70):
+        if k == 17:
+            records.append(
+                _build_synthetic_trr_record(None, natoms=2, has_velocities=True)
+            )
+        else:
+            records.append(
+                _build_synthetic_trr_record(
+                    [(k * 0.1, k * 0.2, k * 0.3), (k * 0.4, k * 0.5, k * 0.6)],
+                    natoms=2,
+                )
+            )
+    mixed_large = tmp_path / "mixed_large.trr"
+    mixed_large.write_bytes(b"".join(records))
+    ml = _streamers.open_trajectory_streamer(mixed_large, "trr")
+    assert ml is not None
+    try:
+        assert ml.frame_count == 69
+        _, b50_before = ml.read_wire_frame(50)
+        _, b17 = ml.read_wire_frame(17)
+        _, b50_after = ml.read_wire_frame(50)
+        assert ml.frame_count == 69
+        assert bytes(b50_before) == bytes(b50_after)
+        # Coordinate frame 17 is record 18 (18 * 1, 18 * 2, ...).
+        np.testing.assert_allclose(
+            np.frombuffer(b17, dtype="<f4").reshape(3, 2),
+            np.array([[18.0, 72.0], [36.0, 90.0], [54.0, 108.0]], dtype=np.float32),
+            rtol=0,
+            atol=1e-3,
+        )
+    finally:
+        ml.close()
+
+    # 4. NetCDF: real classic CDF\x01 (bala.ncdf) + synthetic 64-bit CDF\x02 with scale/offset.
+    u_nc = mda.Universe(df.NCDF, format="NCDF")
+    nc_s = _streamers.open_trajectory_streamer(df.NCDF, "nctraj")
+    assert nc_s is not None
+    try:
+        assert nc_s.atom_count == u_nc.atoms.n_atoms
+        assert nc_s.frame_count == len(u_nc.trajectory)
+        last_nc = len(u_nc.trajectory) - 1
+        u_nc.trajectory[last_nc]
+        expected_nc = u_nc.atoms.positions.T
+        _, nc_np = nc_s.read_wire_frame(last_nc)
+        np.testing.assert_allclose(
+            np.frombuffer(nc_np, dtype="<f4").reshape(3, nc_s.atom_count),
+            expected_nc,
+            rtol=0,
+            atol=1e-4,
+        )
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "numpy", None)
+            _, nc_py = nc_s.read_wire_frame(last_nc)
+        np.testing.assert_allclose(
+            np.frombuffer(nc_py, dtype="<f4").reshape(3, nc_s.atom_count),
+            expected_nc,
+            rtol=0,
+            atol=1e-4,
+        )
+    finally:
+        nc_s.close()
+
+    nc64_frames = [
+        [(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)],
+        [(-1.0, 0.5, 2.5), (3.5, -2.0, 1.0)],
+    ]
+    nc64_path = tmp_path / "traj64.nc"
+    nc64_path.write_bytes(
+        _build_synthetic_netcdf_v3(
+            nc64_frames,
+            version=2,
+            double_precision=True,
+            scale_factor=2.0,
+            add_offset=5.0,
+        )
+    )
+    nc64_s = _streamers.open_trajectory_streamer(nc64_path, "nctraj")
+    assert nc64_s is not None
+    try:
+        assert nc64_s.atom_count == 2 and nc64_s.frame_count == 2
+        expected_f1 = (np.array(nc64_frames[1], dtype=np.float64).T * 2.0 + 5.0).astype(
+            np.float32
+        )
+        _, b_np = nc64_s.read_wire_frame(1)
+        np.testing.assert_allclose(
+            np.frombuffer(b_np, dtype="<f4").reshape(3, 2),
+            expected_f1,
+            rtol=0,
+            atol=1e-5,
+        )
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "numpy", None)
+            _, b_py = nc64_s.read_wire_frame(1)
+        np.testing.assert_allclose(
+            np.frombuffer(b_py, dtype="<f4").reshape(3, 2),
+            expected_f1,
+            rtol=0,
+            atol=1e-5,
+        )
+    finally:
+        nc64_s.close()
+
+    corrupt_hdf = tmp_path / "corrupt_hdf5.nc"
+    corrupt_hdf.write_bytes(b"\x89HDF\r\n\x1a\nnot-a-real-hdf5")
+    assert _streamers.open_trajectory_streamer(corrupt_hdf, "nctraj") is None
+
+    # 5. LAMMPS: triclinic + scaled + out-of-order arbitrary MPI IDs + non-numeric columns.
+    lammps_text = "\n".join(
+        [
+            "ITEM: TIMESTEP",
+            "0",
+            "ITEM: NUMBER OF ATOMS",
+            "3",
+            "ITEM: BOX BOUNDS xy xz yz",
+            "0.0 15.0 5.0",
+            "0.0 10.0 0.0",
+            "0.0 10.0 0.0",
+            "ITEM: ATOMS id type xs ys zs",
+            "105 1 0.0 0.5 0.0",
+            "12  1 1.0 0.0 0.0",
+            "42  1 0.5 0.5 0.5",
+            "ITEM: TIMESTEP",
+            "10",
+            "ITEM: NUMBER OF ATOMS",
+            "3",
+            "ITEM: BOX BOUNDS pp pp pp",
+            "0.0 10.0",
+            "0.0 10.0",
+            "0.0 10.0",
+            "ITEM: ATOMS id element xu yu zu",
+            "3 O 7.0 8.0 9.0",
+            "1 C 1.0 2.0 3.0",
+            "2 N 4.0 5.0 6.0",
+            "",
+        ]
+    )
+    lammps_path = tmp_path / "traj.lammpstrj"
+    lammps_path.write_text(lammps_text, encoding="utf-8")
+    ls = _streamers.open_trajectory_streamer(lammps_path, "lammpstrj")
+    assert ls is not None
+    try:
+        assert ls.atom_count == 3 and ls.frame_count == 2
+        expected_tri = np.array(
+            [[10.0, 7.5, 2.5], [0.0, 5.0, 5.0], [0.0, 5.0, 0.0]], dtype=np.float32
+        )
+        expected_unwrapped = np.array(
+            [[1.0, 4.0, 7.0], [2.0, 5.0, 8.0], [3.0, 6.0, 9.0]], dtype=np.float32
+        )
+        for use_np in (True, False):
+            with monkeypatch.context() as mp:
+                if not use_np:
+                    mp.setitem(sys.modules, "numpy", None)
+                _, lf0 = ls.read_wire_frame(0)
+                _, lf1 = ls.read_wire_frame(1)
+            np.testing.assert_allclose(
+                np.frombuffer(lf0, dtype="<f4").reshape(3, 3),
+                expected_tri,
+                rtol=0,
+                atol=1e-5,
+            )
+            np.testing.assert_allclose(
+                np.frombuffer(lf1, dtype="<f4").reshape(3, 3),
+                expected_unwrapped,
+                rtol=0,
+                atol=1e-5,
+            )
+    finally:
+        ls.close()
+
+
+def test_numpy_free_dcd_and_xtc_streaming_subprocess(tmp_path):
+    pdb_path = tmp_path / "two.pdb"
+    pdb_path.write_text(
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C\n"
+        "ATOM      2  CA  ALA A   2       1.000   0.000   0.000  1.00  0.00           C\n"
+        "END\n",
+        encoding="utf-8",
+    )
+    dcd_path = tmp_path / "two.dcd"
+    dcd_path.write_bytes(
+        _build_synthetic_dcd(
+            [
+                [(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)],
+                [(7.0, 8.0, 9.0), (10.0, 11.0, 12.0)],
+            ],
+            endian=">",
+        )
+    )
+    xtc_path = tmp_path / "two.xtc"
+    xtc_bytes = _build_synthetic_xtc_uncompressed(
+        [
+            [(0.1, 0.2, 0.3), (0.4, 0.5, 0.6)],
+            [(0.7, 0.8, 0.9), (1.0, 1.1, 1.2)],
+        ],
+        magic=2023,
+    )
+    xtc_path.write_bytes(xtc_bytes)
+
+    script = f"""
+import struct, sys
+sys.modules["numpy"] = None
+sys.modules["MDAnalysis"] = None
+sys.modules["mdtraj"] = None
+
+from anymol import MolView
+
+v_dcd = MolView({str(pdb_path)!r}, trajectory={str(dcd_path)!r})
+assert v_dcd._source["kind"] == "coordinates"
+assert v_dcd.frame_count == 2
+raw_f1 = bytes(v_dcd._read_served_frame("1"))
+assert struct.unpack("<6f", raw_f1) == (7.0, 10.0, 8.0, 11.0, 9.0, 12.0)
+v_dcd.close()
+
+v_xtc = MolView({str(pdb_path)!r}, trajectory={str(xtc_path)!r})
+assert v_xtc._source["kind"] == "coordinates"
+assert v_xtc.frame_count == 2
+hdrs, raw_x0 = v_xtc._read_served_frame("0")
+assert hdrs == {{"X-Anymol-Encoding": "xtc"}}
+assert len(raw_x0) == 56 + 2 * 12
+replies = []
+v_xtc.send = lambda msg, buffers=None: replies.append((msg, buffers))
+v_xtc._handle_trajectory_message(
+    v_xtc, {{"type": "trajectory_frame_request", "request_id": "r1", "frame": 1}}, []
+)
+assert replies[0][0]["encoding"] == "xtc"
+assert replies[0][0]["atom_count"] == 2
+assert len(replies[0][1][0]) == 56 + 2 * 12
+v_xtc.close()
+assert sys.modules["numpy"] is None
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Exception ignored" not in proc.stderr
+
+
+def test_streamed_local_trajectory_remote_fallback_fd_cleanup_and_linked_view():
+    import os
+
+    df = pytest.importorskip("MDAnalysisTests.datafiles")
+    from anymol import _streamers
+
+    # Remote _file_request fallback embeds model, clears frames_url, and keeps comm streaming alive.
+    view = MolView(df.GRO, trajectory=df.XTC)
+    try:
+        assert view._source["kind"] == "coordinates"
+        old_model_url = view._source["model"]["url"]
+        old_frames_url = view._source["frames_url"]
+        assert old_frames_url is not None
+        fd = view._trajectory_provider._fd
+        assert isinstance(fd, int)
+
+        view._file_request = True
+        assert view._file_request is False
+        assert "data" in view._source["model"] and "url" not in view._source["model"]
+        assert view._source["frames_url"] is None
+        assert view._frames_url_released is True
+        assert view._trajectory_provider is not None
+
+        for url in (old_model_url, f"{old_frames_url}/0"):
+            status, _, _ = _loopback_request(url)
+            assert status == 404
+
+        sent = []
+        view.send = lambda msg, buffers=None: sent.append((msg, buffers))
+        view._handle_trajectory_message(
+            view,
+            {"type": "trajectory_frame_request", "request_id": "remote-0", "frame": 0},
+            [],
+        )
+        assert len(sent) == 1
+        assert sent[0][0]["type"] == "trajectory_frame"
+        assert sent[0][0]["encoding"] == "xtc"
+        assert len(sent[0][1][0]) > 92
+    finally:
+        view.close()
+
+    # close() released the OS file descriptor cleanly.
+    assert view._trajectory_provider is None
+    with pytest.raises(OSError) as exc_info:
+        os.fstat(fd)
+    assert exc_info.value.errno == errno.EBADF
+
+    # Direct streamer closed-state contract.
+    direct = _streamers.open_trajectory_streamer(df.DCD, "dcd")
+    assert direct is not None
+    direct_fd = direct._fd
+    direct.close()
+    assert direct.read_wire_frame(0) is None
+    with pytest.raises(RuntimeError, match="closed"):
+        direct.read(0)
+    with pytest.raises(OSError) as exc_info2:
+        os.fstat(direct_fd)
+    assert exc_info2.value.errno == errno.EBADF
+
+    # Immediate view.frame_count and frame_indices work directly with LinkedView.
+    go = pytest.importorskip("plotly.graph_objects")
+    dcd_view = MolView(df.PSF, trajectory=df.DCD)
+    try:
+        assert dcd_view.frame_count == 98
+        assert dcd_view.frame_indices == range(98)
+        fig = go.Figure(go.Scatter(x=list(range(98)), y=list(range(98))))
+        panel = LinkedView(fig, dcd_view)
+        try:
+            assert panel._mappings == {0: tuple(range(98))}
+        finally:
+            panel.close()
+    finally:
+        dcd_view.close()
+
+
+def test_bundle_shim_dedup_gating_and_message_protocol(monkeypatch):
+    import types
+
+    from anymol import _bundle
+
+    static_dir = pathlib.Path(__file__).parents[1] / "src" / "anymol" / "static"
+    expected_js = (static_dir / "molstar.js").read_bytes()
+    expected_css = (static_dir / "molstar.css").read_bytes()
+
+    monkeypatch.delenv("ANYWIDGET_HMR", raising=False)
+    monkeypatch.delenv("ANYMOL_INLINE_ESM", raising=False)
+    assert _bundle.use_shim() is True
+
+    # Default MolView uses the tiny deduplication shim instead of syncing 3.8 MB per instance.
+    view = MolView()
+    try:
+        state = view.get_state()
+        assert len(state["_esm"]) < 10_000
+        assert state["_css"] == ""
+        assert _bundle.bundle_hash() in state["_esm"]
+
+        sent = []
+        view.send = lambda msg, buffers=None: sent.append((msg, buffers))
+
+        # Matching bundle request returns exact JS + CSS bytes.
+        view._handle_bundle_message(
+            view,
+            {
+                "type": "anymol_bundle_request",
+                "request_id": "req-1",
+                "hash": _bundle.bundle_hash(),
+            },
+            [],
+        )
+        assert len(sent) == 1
+        msg, bufs = sent[0]
+        assert msg == {
+            "type": "anymol_bundle",
+            "request_id": "req-1",
+            "hash": _bundle.bundle_hash(),
+        }
+        assert bufs is not None and len(bufs) == 2
+        assert bytes(bufs[0]) == expected_js
+        assert bytes(bufs[1]) == expected_css
+
+        # Mismatched hash returns an explicit error message without buffers.
+        sent.clear()
+        view._handle_bundle_message(
+            view,
+            {
+                "type": "anymol_bundle_request",
+                "request_id": "req-2",
+                "hash": "0000000000000000",
+            },
+            [],
+        )
+        assert len(sent) == 1
+        assert sent[0][0]["type"] == "anymol_bundle_error"
+        assert sent[0][0]["request_id"] == "req-2"
+        assert sent[0][1] is None
+
+        # Unrelated custom messages and malformed request_id are ignored cleanly.
+        sent.clear()
+        view._handle_bundle_message(
+            view, {"type": "trajectory_frame_request", "frame": 0}, []
+        )
+        view._handle_bundle_message(
+            view,
+            {
+                "type": "anymol_bundle_request",
+                "request_id": "x" * 200,
+                "hash": _bundle.bundle_hash(),
+            },
+            [],
+        )
+        assert sent == []
+    finally:
+        view.close()
+
+    # Environment opt-outs fall back to full inline _esm/_css.
+    for env_key in ("ANYWIDGET_HMR", "ANYMOL_INLINE_ESM"):
+        monkeypatch.setenv(env_key, "1")
+        assert _bundle.use_shim() is False
+        inline_view = MolView()
+        try:
+            inline_state = inline_view.get_state()
+            assert len(inline_state["_esm"]) == len(expected_js.decode("utf-8"))
+            assert len(inline_state["_css"]) == len(expected_css.decode("utf-8"))
+        finally:
+            inline_view.close()
+        monkeypatch.delenv(env_key, raising=False)
+
+    # Active marimo runtime skips the shim so marimo's native ModuleCache and export html work.
+    fake_context = types.ModuleType("marimo._runtime.context")
+    fake_context.get_context = lambda: object()  # type: ignore[attr-defined]
+    fake_runtime = types.ModuleType("marimo._runtime")
+    fake_runtime.context = fake_context  # type: ignore[attr-defined]
+    fake_marimo = types.ModuleType("marimo")
+    fake_marimo._runtime = fake_runtime  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "marimo", fake_marimo)
+    monkeypatch.setitem(sys.modules, "marimo._runtime", fake_runtime)
+    monkeypatch.setitem(sys.modules, "marimo._runtime.context", fake_context)
+    assert _bundle.use_shim() is False
+    marimo_view = MolView()
+    try:
+        assert len(marimo_view.get_state()["_esm"]) == len(expected_js.decode("utf-8"))
+    finally:
+        marimo_view.close()
+
+
+def test_streamer_fd_reuse_safety_and_fifo_nonblocking(tmp_path, monkeypatch):
+    import os
+    import threading
+    import time
+
+    from anymol import _streamers
+
+    xtc_path = tmp_path / "tiny.xtc"
+    xtc_path.write_bytes(
+        _build_synthetic_xtc_uncompressed(
+            [
+                [(0.1, 0.2, 0.3), (0.4, 0.5, 0.6)],
+                [(0.7, 0.8, 0.9), (1.0, 1.1, 1.2)],
+            ]
+        )
+    )
+    secret_path = tmp_path / "secret.bin"
+    secret_path.write_bytes(b"SECRET_UNRELATED_FILE_CONTENT" * 200)
+
+    # 1. Deterministic pin test: close() blocks until an in-flight read completes,
+    #    blocks new acquisitions immediately, and closes the FD only afterward.
+    _streamers.clear_index_cache()
+    pinned = _streamers.open_trajectory_streamer(xtc_path, "xtc")
+    assert pinned is not None
+    orig_fd = pinned._fd
+    expected_frame0 = pinned.read_wire_frame(0)
+    assert expected_frame0 is not None
+    expected_bytes = bytes(expected_frame0[1])
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_pread_exact_fd = pinned._pread_exact_fd
+
+    def _delayed_read(fd: int, offset: int, length: int) -> bytes:
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return real_pread_exact_fd(fd, offset, length)
+
+    monkeypatch.setattr(pinned, "_pread_exact_fd", _delayed_read)
+    read_result: list[object] = []
+
+    def _reader() -> None:
+        read_result.append(pinned.read_wire_frame(0))
+
+    reader_thread = threading.Thread(target=_reader)
+    reader_thread.start()
+    assert entered.wait(timeout=5.0)
+
+    closer_thread = threading.Thread(target=pinned.close)
+    closer_thread.start()
+    deadline = time.monotonic() + 2.0
+    while not pinned._closing and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert pinned._closing is True
+    assert closer_thread.is_alive()
+    assert os.fstat(orig_fd).st_size > 0
+    # Concurrent newcomer sees closing state and gets None immediately.
+    assert pinned.read_wire_frame(0) is None
+
+    release.set()
+    reader_thread.join(timeout=5.0)
+    closer_thread.join(timeout=5.0)
+    assert not reader_thread.is_alive() and not closer_thread.is_alive()
+    assert len(read_result) == 1 and read_result[0] is not None
+    assert bytes(read_result[0][1]) == expected_bytes  # type: ignore[index]
+    with pytest.raises(OSError) as exc_info:
+        os.fstat(orig_fd)
+    assert exc_info.value.errno == errno.EBADF
+
+    # 2. Concurrent readers + close() + immediate FD recycling (pipe & secret file)
+    #    under both POSIX (pread) and simulated Windows (lseek+read) paths.
+    for simulate_windows in (False, True):
+        with monkeypatch.context() as mp:
+            if simulate_windows:
+                mp.setattr(_streamers, "_HAS_PREAD", False)
+                mp.setattr(_streamers, "_HAS_PREADV", False)
+                mp.setattr(_streamers.LocalTrajectoryStreamer, "lock_free", False)
+            errors: list[str] = []
+            for _ in range(12):
+                s = _streamers.open_trajectory_streamer(xtc_path, "xtc")
+                assert s is not None
+                stop = threading.Event()
+                recycled_fds: list[int] = []
+
+                def _worker(
+                    streamer: typing.Any = s, flag: threading.Event = stop
+                ) -> None:
+                    while not flag.is_set():
+                        try:
+                            res = streamer.read_wire_frame(0)
+                            if res is None:
+                                break
+                            payload = bytes(res[1])
+                            if (
+                                b"SECRET_UNRELATED" in payload
+                                or payload != expected_bytes
+                            ):
+                                errors.append("leaked or corrupted payload")
+                                flag.set()
+                                break
+                        except Exception as exc:
+                            errors.append(f"{type(exc).__name__}: {exc}")
+                            flag.set()
+                            break
+
+                def _closer(
+                    streamer: typing.Any = s,
+                    flag: threading.Event = stop,
+                    fds: list[int] = recycled_fds,
+                ) -> None:
+                    time.sleep(0.0005)
+                    streamer.close()
+                    r_fd, w_fd = os.pipe()
+                    sec_fd = os.open(secret_path, os.O_RDONLY)
+                    fds.extend([r_fd, w_fd, sec_fd])
+                    time.sleep(0.001)
+                    flag.set()
+
+                threads = [threading.Thread(target=_worker) for _ in range(4)]
+                tc = threading.Thread(target=_closer)
+                for t in threads:
+                    t.start()
+                tc.start()
+                tc.join(timeout=5.0)
+                for t in threads:
+                    t.join(timeout=5.0)
+                for fd_num in recycled_fds:
+                    try:
+                        os.close(fd_num)
+                    except OSError:
+                        pass
+                s.close()
+                assert not errors, (
+                    f"FD-reuse errors (windows={simulate_windows}): {errors}"
+                )
+
+    # 3. FIFO paths return None immediately without blocking on open().
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "trap.xtc"
+        os.mkfifo(fifo_path)
+        result_box: list[object] = []
+
+        def _open_fifo() -> None:
+            result_box.append(_streamers.open_trajectory_streamer(fifo_path, "xtc"))
+
+        t_fifo = threading.Thread(target=_open_fifo, daemon=True)
+        t0 = time.monotonic()
+        t_fifo.start()
+        t_fifo.join(timeout=2.0)
+        assert not t_fifo.is_alive(), "open_trajectory_streamer blocked on FIFO"
+        assert time.monotonic() - t0 < 2.0
+        assert result_box == [None]
+
+
+def test_trr_exact_count_long_version_lammps_validation_and_f32_scale_parity(
+    tmp_path, monkeypatch
+):
+    import struct
+
+    np = pytest.importorskip("numpy")
+    from anymol import _streamers
+
+    _streamers.clear_index_cache()
+
+    # 1. Mixed-frequency > 64-frame TRR reports exact frame_count at open() and never mutates.
+    mixed_records = []
+    for k in range(100):
+        if k in (0, 1, 2) or k >= 50:
+            mixed_records.append(
+                _build_synthetic_trr_record(
+                    [(float(k), 0.5, 0.25), (float(k) + 0.1, 0.6, 0.35)], natoms=2
+                )
+            )
+        else:
+            mixed_records.append(
+                _build_synthetic_trr_record(None, natoms=2, has_velocities=True)
+            )
+    trr_mixed = tmp_path / "mixed100.trr"
+    trr_mixed.write_bytes(b"".join(mixed_records))
+    s_mixed = _streamers.open_trajectory_streamer(trr_mixed, "trr")
+    assert s_mixed is not None
+    try:
+        assert s_mixed.frame_count == 53
+        _, raw50_before = s_mixed.read_wire_frame(50)
+        _, raw3 = s_mixed.read_wire_frame(3)
+        _, raw50_after = s_mixed.read_wire_frame(50)
+        assert s_mixed.frame_count == 53
+        assert bytes(raw50_before) == bytes(raw50_after)
+        # Coordinate frame 3 corresponds to record 50 (x0 = 50.0 nm = 500.0 A).
+        assert np.frombuffer(raw3, dtype="<f4")[0] == pytest.approx(500.0)
+    finally:
+        s_mixed.close()
+
+    # 2. TRR headers with 200-byte and 256-byte version strings open and decode cleanly.
+    for vlen in (200, 256):
+        longver_path = tmp_path / f"longver_{vlen}.trr"
+        longver_path.write_bytes(
+            _build_synthetic_trr_record(
+                [(0.2, 0.4, 0.6), (0.8, 1.0, 1.2)],
+                natoms=2,
+                version=b"V" * vlen,
+            )
+        )
+        s_lv = _streamers.open_trajectory_streamer(longver_path, "trr")
+        assert s_lv is not None
+        try:
+            assert s_lv.atom_count == 2 and s_lv.frame_count == 1
+            _, raw_lv = s_lv.read_wire_frame(0)
+            np.testing.assert_allclose(
+                np.frombuffer(raw_lv, dtype="<f4").reshape(3, 2),
+                np.array([[2.0, 8.0], [4.0, 10.0], [6.0, 12.0]], dtype=np.float32),
+                rtol=0,
+                atol=1e-5,
+            )
+        finally:
+            s_lv.close()
+
+    # 3. LAMMPS uneven per-row column counts rejected in both NumPy and stdlib paths.
+    uneven_path = tmp_path / "uneven.lammpstrj"
+    uneven_path.write_text(
+        "ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n2\n"
+        "ITEM: BOX BOUNDS pp pp pp\n0 10\n0 10\n0 10\n"
+        "ITEM: ATOMS id x y z\n"
+        "1 1.0 2.0\n"
+        "2 4.0 5.0 6.0 7.0\n",
+        encoding="utf-8",
+    )
+    s_uneven = _streamers.open_trajectory_streamer(uneven_path, "lammpstrj")
+    assert s_uneven is not None
+    try:
+        with pytest.raises(ValueError, match="Missing columns"):
+            s_uneven.read_wire_frame(0)
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "numpy", None)
+            with pytest.raises(ValueError, match="Missing columns"):
+                s_uneven.read_wire_frame(0)
+    finally:
+        s_uneven.close()
+
+    # 4. LAMMPS non-finite box bounds rejected at open (frame 0) and on read (frame 1).
+    nanbox_path = tmp_path / "nanbox.lammpstrj"
+    nanbox_path.write_text(
+        "ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n2\n"
+        "ITEM: BOX BOUNDS pp pp pp\n0 nan\n0 10\n0 10\n"
+        "ITEM: ATOMS id xs ys zs\n1 0.1 0.2 0.3\n2 0.4 0.5 0.6\n",
+        encoding="utf-8",
+    )
+    assert _streamers.open_trajectory_streamer(nanbox_path, "lammpstrj") is None
+
+    nanbox_f1_path = tmp_path / "nanbox_f1.lammpstrj"
+    nanbox_f1_path.write_text(
+        "ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n1\n"
+        "ITEM: BOX BOUNDS pp pp pp\n0 10\n0 10\n0 10\n"
+        "ITEM: ATOMS id x y z\n1 1.0 2.0 3.0\n"
+        "ITEM: TIMESTEP\n1\nITEM: NUMBER OF ATOMS\n1\n"
+        "ITEM: BOX BOUNDS pp pp pp\n-1e308 1e308\n0 10\n0 10\n"
+        "ITEM: ATOMS id xs ys zs\n1 0.5 0.5 0.5\n",
+        encoding="utf-8",
+    )
+    s_nan1 = _streamers.open_trajectory_streamer(nanbox_f1_path, "lammpstrj")
+    assert s_nan1 is not None
+    try:
+        assert s_nan1.read_wire_frame(0) is not None
+        with pytest.raises(ValueError, match="Invalid or incomplete LAMMPS"):
+            s_nan1.read_wire_frame(1)
+    finally:
+        s_nan1.close()
+
+    # 5. LAMMPS float-syntax IDs and subnormal box_len match bit-for-bit across NumPy & stdlib.
+    fltid_path = tmp_path / "fltid.lammpstrj"
+    fltid_path.write_text(
+        "ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n2\n"
+        "ITEM: BOX BOUNDS pp pp pp\n0 10\n0 10\n0 10\n"
+        "ITEM: ATOMS id x y z\n2.0 9.0 8.0 7.0\n1.0 1.0 2.0 3.0\n",
+        encoding="utf-8",
+    )
+    s_fltid = _streamers.open_trajectory_streamer(fltid_path, "lammpstrj")
+    assert s_fltid is not None
+    try:
+        _, np_id = s_fltid.read_wire_frame(0)
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "numpy", None)
+            _, py_id = s_fltid.read_wire_frame(0)
+        assert bytes(np_id) == bytes(py_id)
+        assert struct.unpack("<6f", bytes(np_id)) == (1.0, 9.0, 2.0, 8.0, 3.0, 7.0)
+    finally:
+        s_fltid.close()
+
+    subbox_path = tmp_path / "subbox.lammpstrj"
+    subbox_path.write_text(
+        "ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n2\n"
+        "ITEM: BOX BOUNDS xy xz yz pp pp pp\n0 10 1.0\n0 10 1.0\n0 1e-320 1.0\n"
+        "ITEM: ATOMS id xs ys z\n1 0.5 0.5 1e-321\n2 0.5 0.5 2e-321\n",
+        encoding="utf-8",
+    )
+    s_sub = _streamers.open_trajectory_streamer(subbox_path, "lammpstrj")
+    assert s_sub is not None
+    try:
+        _, np_sub = s_sub.read_wire_frame(0)
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "numpy", None)
+            _, py_sub = s_sub.read_wire_frame(0)
+        assert bytes(np_sub) == bytes(py_sub)
+        assert np.all(np.isfinite(np.frombuffer(np_sub, dtype="<f4")))
+    finally:
+        s_sub.close()
+
+    # 6. NumPy vs stdlib float32 scale_factor bit-exactness (non-power-of-two scale=0.1).
+    nc_coords = [
+        [(1.234567, -2.345678, 3.456789), (-4.567891, 5.678912, -6.789123)],
+    ]
+    nc_path = tmp_path / "scale_f32.nc"
+    nc_path.write_bytes(
+        _build_synthetic_netcdf_v3(
+            nc_coords, version=1, double_precision=False, scale_factor=0.1
+        )
+    )
+    s_nc = _streamers.open_trajectory_streamer(nc_path, "nctraj")
+    assert s_nc is not None
+    try:
+        _, np_nc = s_nc.read_wire_frame(0)
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "numpy", None)
+            _, py_nc = s_nc.read_wire_frame(0)
+        assert bytes(np_nc) == bytes(py_nc)
+        expected_f64 = (
+            np.array(nc_coords[0], dtype=np.float32).T.astype(np.float64) * 0.1
+        ).astype("<f4")
+        assert bytes(np_nc) == expected_f64.tobytes()
+    finally:
+        s_nc.close()
+
+
+def test_sources_frame_header_validation_and_molview_subclass_and_init_cleanup(
+    tmp_path, monkeypatch
+):
+    import os
+
+    from anymol import _bundle, _streamers
+
+    # 1. _sources rejects reserved and invalid frame response headers with HTTP 500.
+    bad_headers = [
+        {"Content-Length": "0"},
+        {"Connection": "close"},
+        {"Transfer-Encoding": "chunked"},
+        {"Access-Control-Allow-Origin": "https://evil.example"},
+        {"Bad Header": "1"},
+        {"X-Test:Inject": "1"},
+        {"": "1"},
+        {"X-Anymol-Encoding": "xtc\r\nX-Evil: 1"},
+        {"X-Anymol-Encoding": "xtc\x00bad"},
+        {"X-Anymol-Encoding": "xtc-\u2603"},
+    ]
+    active_headers: dict[str, str] = {}
+
+    class _HeaderReader:
+        def read(self, _frame_part: str):
+            return active_headers, b"\x00\x00\x80?"
+
+    reader = _HeaderReader()
+    frames_url = _sources.serve_frames(reader.read)
+    try:
+        for hdrs in bad_headers:
+            active_headers = hdrs
+            status, resp_headers, body = _loopback_request(f"{frames_url}/0")
+            assert status == 500, f"Expected 500 for {hdrs!r}, got {status}"
+            assert resp_headers.get("x-anymol-error") == "1"
+            assert b"Invalid response header" in body
+
+        active_headers = {"X-Anymol-Encoding": "xtc"}
+        status_ok, resp_ok, body_ok = _loopback_request(f"{frames_url}/0")
+        assert status_ok == 200
+        assert resp_ok.get("x-anymol-encoding") == "xtc"
+        assert body_ok == b"\x00\x00\x80?"
+    finally:
+        _sources.release_url(frames_url)
+
+    # 2. MolView subclasses overriding _esm or _css preserve their custom assets
+    #    even when the bundle deduplication shim is active.
+    monkeypatch.delenv("ANYWIDGET_HMR", raising=False)
+    monkeypatch.delenv("ANYMOL_INLINE_ESM", raising=False)
+    assert _bundle.use_shim() is True
+
+    class _CustomEsmView(MolView):
+        _esm = "export default { render() {} }"
+
+    class _CustomCssView(MolView):
+        _css = ".anymol-custom { outline: 1px solid red; }"
+
+    esm_sub = _CustomEsmView()
+    css_sub = _CustomCssView()
+    try:
+        assert esm_sub.get_state()["_esm"] == "export default { render() {} }"
+        assert (
+            css_sub.get_state()["_css"] == ".anymol-custom { outline: 1px solid red; }"
+        )
+    finally:
+        esm_sub.close()
+        css_sub.close()
+
+    # 3. Late failure inside MolView.__init__ (after super().__init__ and serve_frames)
+    #    releases served URLs, closes the streamer FD, and closes the widget cleanly.
+    pdb_path = tmp_path / "sys.pdb"
+    pdb_path.write_text(
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C\n"
+        "ATOM      2  CA  ALA A   2       1.000   0.000   0.000  1.00  0.00           C\n"
+        "END\n",
+        encoding="utf-8",
+    )
+    dcd_path = tmp_path / "sys.dcd"
+    dcd_path.write_bytes(_build_synthetic_dcd([[(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)]]))
+    baseline_files = dict(_sources._files)
+    baseline_streams = set(_sources._streams)
+    opened_fds: list[int] = []
+    real_open = _streamers.open_trajectory_streamer
+
+    def _tracking_open(path: typing.Any, fmt: str):
+        s = real_open(path, fmt)
+        if s is not None:
+            opened_fds.append(s._fd)
+        return s
+
+    closed_count = 0
+    real_close = MolView.close
+
+    def _tracking_close(self: MolView) -> None:
+        nonlocal closed_count
+        closed_count += 1
+        real_close(self)
+
+    real_on_msg = MolView.on_msg
+
+    def _failing_on_msg(
+        self: MolView, callback: typing.Any, remove: bool = False
+    ) -> None:
+        if callback == self._handle_trajectory_message:
+            raise RuntimeError("injected late init failure")
+        real_on_msg(self, callback, remove=remove)
+
+    monkeypatch.setattr(_streamers, "open_trajectory_streamer", _tracking_open)
+    monkeypatch.setattr(MolView, "close", _tracking_close)
+    monkeypatch.setattr(MolView, "on_msg", _failing_on_msg)
+
+    import ipywidgets
+
+    baseline_widgets = len(ipywidgets.Widget._active_widgets)
+    with pytest.raises(RuntimeError, match="injected late init failure"):
+        MolView(pdb_path, trajectory=dcd_path)
+
+    assert closed_count >= 1
+    assert len(ipywidgets.Widget._active_widgets) == baseline_widgets
+    assert _sources._files == baseline_files
+    assert set(_sources._streams) == baseline_streams
+    assert len(opened_fds) == 1
+    with pytest.raises(OSError) as exc_info:
+        os.fstat(opened_fds[0])
+    assert exc_info.value.errno == errno.EBADF

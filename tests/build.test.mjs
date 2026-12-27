@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -10,7 +11,11 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import * as esbuild from 'esbuild';
 import React from 'react';
-import { lightweightMarkdownPlugin, minifyGlsl } from '../js/tools/esbuild-plugins.mjs';
+import {
+    deduplicateMolstarThemeCss,
+    lightweightMarkdownPlugin,
+    minifyGlsl,
+} from '../js/tools/esbuild-plugins.mjs';
 
 const execFileAsync = promisify(execFile);
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -81,12 +86,13 @@ test('generated assets, notices, versions, and VS Code bundles match their sourc
             'streamer-worker.js',
             'webview.js',
             'webview.css',
-            'molstar-light.css',
-            'molstar-dark.css',
+            'molstar.css',
         ]) {
             const bytes = await readFile(join(vscodeOut, asset));
             assert.ok(bytes.byteLength > 0, `vscode/${asset} must not be empty.`);
         }
+        assert.equal(existsSync(join(vscodeOut, 'molstar-light.css')), false, 'stale molstar-light.css must not exist');
+        assert.equal(existsSync(join(vscodeOut, 'molstar-dark.css')), false, 'stale molstar-dark.css must not exist');
     } finally {
         await rm(outdir, { recursive: true, force: true });
     }
@@ -284,6 +290,11 @@ test('build CLI supports --watch=false and space-separated --outdir, and VS Code
             assert.ok(bytes.byteLength > 0, `js/tools/build.mjs --outdir ${asset} must not be empty`);
         }
 
+        await mkdir(vscodeOut, { recursive: true });
+        await Promise.all([
+            writeFile(join(vscodeOut, 'molstar-light.css'), '/* stale */'),
+            writeFile(join(vscodeOut, 'molstar-dark.css'), '/* stale */'),
+        ]);
         await execFileAsync(
             process.execPath,
             ['vscode/build.mjs', '--watch=false', '--outdir', vscodeOut],
@@ -296,12 +307,13 @@ test('build CLI supports --watch=false and space-separated --outdir, and VS Code
             'streamer-worker.js',
             'webview.js',
             'webview.css',
-            'molstar-light.css',
-            'molstar-dark.css',
+            'molstar.css',
         ]) {
             const bytes = await readFile(join(vscodeOut, asset));
             assert.ok(bytes.byteLength > 0, `vscode/build.mjs --outdir ${asset} must not be empty`);
         }
+        assert.equal(existsSync(join(vscodeOut, 'molstar-light.css')), false, 'stale molstar-light.css must be removed');
+        assert.equal(existsSync(join(vscodeOut, 'molstar-dark.css')), false, 'stale molstar-dark.css must be removed');
 
         // Verify MolScript pymol/vmd/jmol transpiler parsers are bundled in webview.js (not stubbed out).
         const webviewJs = await readFile(join(vscodeOut, 'webview.js'), 'utf8');
@@ -323,4 +335,268 @@ test('build CLI supports --watch=false and space-separated --outdir, and VS Code
         await rm(outdir, { recursive: true, force: true });
     }
 });
+
+function parseCustomPropertyBlock(css, selectorPattern, label) {
+    const match = selectorPattern.exec(css);
+    assert.ok(match, `Missing ${label} custom property block in deduplicated CSS`);
+    const vars = new Map();
+    for (const line of match[1].split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const colon = trimmed.indexOf(':');
+        assert.ok(colon > 0, `Malformed custom property line in ${label}: ${trimmed}`);
+        const name = trimmed.slice(0, colon).trim();
+        const value = trimmed.slice(colon + 1).trim().replace(/;$/, '').trim();
+        assert.doesNotMatch(value, /!important/i, `${label} custom property ${name} must not embed !important`);
+        vars.set(name, value);
+    }
+    return { vars, fullMatch: match[0] };
+}
+
+test('deduplicateMolstarThemeCss losslessly reproduces light.css and dark.css and rejects mismatches', async () => {
+    const req = createRequire(import.meta.url);
+    const [lightCss, darkCss] = await Promise.all([
+        readFile(req.resolve('molstar/build/viewer/theme/light.css'), 'utf8'),
+        readFile(req.resolve('molstar/build/viewer/theme/dark.css'), 'utf8'),
+    ]);
+
+    const deduped = await deduplicateMolstarThemeCss(lightCss, darkCss);
+    assert.match(
+        deduped,
+        /\/\*!\s*normalize\.css\b/,
+        'deduplicated Mol* CSS must preserve normalize.css legal banner',
+    );
+    assert.match(
+        deduped,
+        /var\(--m\d+\)\s*!important/,
+        'deduplicated Mol* CSS must keep !important on declarations referencing custom properties',
+    );
+
+    const [expandedNorm, expectedLight, expectedDark] = await Promise.all([
+        esbuild.transform(deduped, { loader: 'css', minify: false, legalComments: 'none' }),
+        esbuild.transform(lightCss, { loader: 'css', minify: false, legalComments: 'none' }),
+        esbuild.transform(darkCss, { loader: 'css', minify: false, legalComments: 'none' }),
+    ]);
+
+    const rootBlock = parseCustomPropertyBlock(
+        expandedNorm.code,
+        /^:root \{\n([\s\S]*?)\n\}\n/,
+        ':root',
+    );
+    const afterRoot = expandedNorm.code.slice(rootBlock.fullMatch.length);
+    const darkBlock = parseCustomPropertyBlock(
+        afterRoot,
+        /^body\.vscode-dark:not\(\.vscode-high-contrast-light\),\nbody\.vscode-high-contrast:not\(\.vscode-high-contrast-light\) \{\n([\s\S]*?)\n\}\n/,
+        'dark theme',
+    );
+    const ruleBody = afterRoot.slice(darkBlock.fullMatch.length);
+
+    assert.ok(rootBlock.vars.size > 0, 'expected non-empty theme custom properties');
+    assert.deepEqual([...rootBlock.vars.keys()], [...darkBlock.vars.keys()]);
+    for (const [name, lv] of rootBlock.vars) {
+        const dv = darkBlock.vars.get(name);
+        for (const val of [lv, dv]) {
+            assert.doesNotMatch(
+                val,
+                /\b(?:tint|shade|var)\s*\(/i,
+                `Custom property ${name} must not hoist unsafe value: ${val}`,
+            );
+            assert.doesNotMatch(
+                val,
+                /^(?:inherit|initial|unset|revert|revert-layer)$/i,
+                `Custom property ${name} must not hoist CSS-wide keyword: ${val}`,
+            );
+        }
+    }
+
+    // Separate direct dark override rules (emitted for non-custom-property-safe values like Mol*'s
+    // uncompiled SCSS `tint(...)`) and verify both light and dark stylesheets reconstruct 100%.
+    const darkOverrideRe =
+        /body\.vscode-dark:not\(\.vscode-high-contrast-light\) ([^\n,]+),\nbody\.vscode-high-contrast:not\(\.vscode-high-contrast-light\) \1 \{\n([\s\S]*?)\n\}\n/g;
+    const darkOverrides = [];
+    const lightBaseBody = ruleBody.replace(darkOverrideRe, (_full, sel, decls) => {
+        darkOverrides.push({ sel, decls });
+        return '';
+    });
+    assert.equal(
+        darkOverrides.length,
+        2,
+        `Expected 2 direct dark overrides for Mol* tint() slider rules, got ${darkOverrides.length}`,
+    );
+    for (const ov of darkOverrides) {
+        assert.match(ov.decls, /\btint\(/i);
+    }
+
+    const expandVars = (cssText, varMap) => cssText.replace(/var\((--m\d+)\)/g, (full, name) => {
+        assert.ok(varMap.has(name), `Reference to undefined custom property ${full}`);
+        return varMap.get(name);
+    });
+
+    // Apply each direct dark override back onto its matching base rule to verify dark.css 100%.
+    let darkAppliedBody = lightBaseBody;
+    for (const { sel, decls } of darkOverrides) {
+        const escapedSel = sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const overrideDecls = new Map();
+        for (const line of decls.split('\n')) {
+            const m = /^\s*([^:]+):\s*([\s\S]+);$/.exec(line);
+            assert.ok(m, `Malformed dark override declaration: ${line}`);
+            overrideDecls.set(m[1].trim(), m[2].trim());
+        }
+        let replaced = false;
+        darkAppliedBody = darkAppliedBody.replace(
+            new RegExp(`(${escapedSel} \\{\\n)([\\s\\S]*?)(\\n\\}\\n)`),
+            (_full, open, body, close) => {
+                replaced = true;
+                const updated = body
+                    .split('\n')
+                    .map(line => {
+                        const m = /^(\s*)([^:]+):\s*([\s\S]+);$/.exec(line);
+                        if (m && overrideDecls.has(m[2].trim())) {
+                            return `${m[1]}${m[2].trim()}: ${overrideDecls.get(m[2].trim())};`;
+                        }
+                        return line;
+                    })
+                    .join('\n');
+                return `${open}${updated}${close}`;
+            },
+        );
+        assert.ok(replaced, `Base rule not found for direct dark override selector: ${sel}`);
+    }
+
+    const [reconstructedLight, reconstructedDark] = await Promise.all([
+        esbuild.transform(expandVars(lightBaseBody, rootBlock.vars), {
+            loader: 'css',
+            minify: false,
+            legalComments: 'none',
+        }),
+        esbuild.transform(expandVars(darkAppliedBody, darkBlock.vars), {
+            loader: 'css',
+            minify: false,
+            legalComments: 'none',
+        }),
+    ]);
+    assert.equal(
+        reconstructedLight.code,
+        expectedLight.code,
+        'Expanding :root custom properties must reproduce normalized light.css 100%',
+    );
+    assert.equal(
+        reconstructedDark.code,
+        expectedDark.code,
+        'Expanding dark theme custom properties + direct dark overrides must reproduce normalized dark.css 100%',
+    );
+
+    // Structural mismatches and invalid inputs must fail loudly instead of silently misaligning styles.
+    await assert.rejects(
+        () => deduplicateMolstarThemeCss('.a { color: #fff; }', '.a { color: #000; } .b { color: #111; }'),
+        /rule count mismatch/i,
+    );
+    await assert.rejects(
+        () => deduplicateMolstarThemeCss('.a { color: #fff; }', '.b { color: #000; }'),
+        /selector mismatch/i,
+    );
+    await assert.rejects(
+        () => deduplicateMolstarThemeCss('.a { color: #fff; }', '.a { background: #000; }'),
+        /property mismatch/i,
+    );
+    await assert.rejects(
+        () => deduplicateMolstarThemeCss('.a { color: #fff; }', '.a { color: #000; opacity: 1; }'),
+        /declaration count mismatch/i,
+    );
+    await assert.rejects(
+        () => deduplicateMolstarThemeCss('.a { color: #fff !important; }', '.a { color: #000; }'),
+        /!important mismatch/i,
+    );
+    await assert.rejects(
+        () => deduplicateMolstarThemeCss(
+            '@media (min-width: 100px) { .a { color: #fff; } }',
+            '@media (min-width: 200px) { .a { color: #000; } }',
+        ),
+        /at-rule prelude mismatch/i,
+    );
+    await assert.rejects(
+        () => deduplicateMolstarThemeCss(
+            '@font-face { font-family: A; src: url(light.woff2); }',
+            '@font-face { font-family: A; src: url(dark.woff2); }',
+        ),
+        /Cannot deduplicate differing declarations inside "@font-face"/i,
+    );
+});
+
+test('deduplicateMolstarThemeCss handles unquoted url(/*), unsafe values, and rejects html/:root diffs', async () => {
+    // 1. Unquoted url(...) containing /* and /*notcomment*/ must never be tokenized as CSS comments.
+    for (const [lightUrl, darkUrl] of [
+        ['https://example.com/a/*b/light.png', 'https://example.com/a/*b/dark.png'],
+        ['https://example.com/*notcomment*/light.png', 'https://example.com/*notcomment*/dark.png'],
+        ['https://example.com/a\\)b/*c/light.png', 'https://example.com/a\\)b/*c/dark.png'],
+    ]) {
+        const deduped = await deduplicateMolstarThemeCss(
+            `.icon { background-image: url(${lightUrl}); }`,
+            `.icon { background-image: url(${darkUrl}); }`,
+            { minify: true },
+        );
+        const parsed = await esbuild.transform(deduped, { loader: 'css', minify: false });
+        assert.equal(parsed.warnings.length, 0, `Unexpected esbuild warnings for ${lightUrl}`);
+        assert.ok(deduped.includes(`url(${lightUrl})`), `Missing verbatim light URL ${lightUrl}`);
+        assert.ok(deduped.includes(`url(${darkUrl})`), `Missing verbatim dark URL ${darkUrl}`);
+    }
+
+    // 2. Uncompiled SCSS tint()/shade() must NOT be hoisted to var(--mN); emit direct dark overrides
+    //    and preserve enclosing @media / @supports blocks.
+    const tintDeduped = await deduplicateMolstarThemeCss(
+        '@media (min-width: 600px) { @supports (display: grid) { .slider-dot { border-color: tint(#332b1f, 50%); background: shade(#fff, 10%); color: #111; } } }',
+        '@media (min-width: 600px) { @supports (display: grid) { .slider-dot { border-color: tint(#ccd4e0, 50%); background: shade(#000, 10%); color: #eee; } } }',
+        { minify: false },
+    );
+    assert.match(tintDeduped, /:root \{\n  --m0: #111;\n\}/);
+    assert.doesNotMatch(tintDeduped, /--m\d+:\s*(?:tint|shade)\(/i);
+    assert.match(tintDeduped, /border-color: tint\(#332b1f, 50%\);/);
+    assert.match(tintDeduped, /background: shade\(#fff, 10%\);/);
+    assert.match(
+        tintDeduped,
+        /@media \(min-width: 600px\) \{\s*@supports \(display: grid\) \{[\s\S]*body\.vscode-dark:not\(\.vscode-high-contrast-light\) \.slider-dot,\s*body\.vscode-high-contrast:not\(\.vscode-high-contrast-light\) \.slider-dot \{\s*border-color: tint\(#ccd4e0, 50%\);\s*background: shade\(#000, 10%\);\s*\}/,
+    );
+
+    // 3. CSS-wide keywords (inherit, initial) and element-scoped var(--local) use direct dark overrides.
+    const unsafeKeywordsDeduped = await deduplicateMolstarThemeCss(
+        '.a { background-color: inherit; color: initial !important; --local: #fff; border-color: var(--local); } body.app { outline-color: unset; }',
+        '.a { background-color: #111; color: #222 !important; --local: #fff; border-color: #000; } body.app { outline-color: #333; }',
+        { minify: false },
+    );
+    assert.doesNotMatch(unsafeKeywordsDeduped, /--m0/);
+    assert.match(unsafeKeywordsDeduped, /\.a \{\s*background-color: inherit;\s*color: initial !important;\s*--local: #fff;\s*border-color: var\(--local\);\s*\}/);
+    assert.match(
+        unsafeKeywordsDeduped,
+        /body\.vscode-dark:not\(\.vscode-high-contrast-light\) \.a,\s*body\.vscode-high-contrast:not\(\.vscode-high-contrast-light\) \.a \{\s*background-color: #111;\s*color: #222 !important;\s*border-color: #000;\s*\}/,
+    );
+    assert.match(
+        unsafeKeywordsDeduped,
+        /body\.vscode-dark:not\(\.vscode-high-contrast-light\)\.app,\s*body\.vscode-high-contrast:not\(\.vscode-high-contrast-light\)\.app \{\s*outline-color: #333;\s*\}/,
+    );
+
+    // 4. Reject differing declarations on html / :root selectors (body.vscode-dark cannot override them).
+    for (const [lightSel, darkSel] of [
+        ['html { background: #fff; }', 'html { background: #000; }'],
+        [':root { color: #fff; }', ':root { color: #000; }'],
+        ['.a, html { color: #fff; }', '.a, html { color: #000; }'],
+        ['html, .a { color: #fff; }', 'html, .a { color: #000; }'],
+        [':is(:root, .a) { color: inherit; }', ':is(:root, .a) { color: #000; }'],
+    ]) {
+        await assert.rejects(
+            () => deduplicateMolstarThemeCss(lightSel, darkSel),
+            /root\/html selector/i,
+        );
+    }
+
+    // Identical :root / html rules with no differing declarations remain valid.
+    const identicalRoot = await deduplicateMolstarThemeCss(
+        ':root { --keep: 10px; } html { font-size: 14px; } .a { color: #fff; }',
+        ':root { --keep: 10px; } html { font-size: 14px; } .a { color: #000; }',
+        { minify: false },
+    );
+    assert.match(identicalRoot, /:root \{\n  --m0: #fff;\n\}/);
+    assert.match(identicalRoot, /html \{\n  font-size: 14px;\n\}/);
+});
+
+
 

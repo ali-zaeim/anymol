@@ -25,7 +25,7 @@ export type ResolvedSource =
     | { kind: 'pdb'; id: string }
     | StructureSource<ResolvedFile>
     | NativeSource<ResolvedFile>
-    | CoordinatesSource;
+    | CoordinatesSource<ResolvedFile>;
 
 export type FileLoad = ReturnType<typeof fileSource<''>>;
 export type Format = BuiltInTrajectoryFormat;
@@ -96,6 +96,10 @@ export async function resolveSourceFiles(
         ]);
         return model && coordinates ? { kind: 'native', model, coordinates } : null;
     }
+    if (source.kind === 'coordinates') {
+        const model = await fetchServedFile(source.model, aborts);
+        return model ? { ...source, model } : null;
+    }
     return source;
 }
 
@@ -113,7 +117,7 @@ export function getTrajectorySource(source: ResolvedSource): LoadTrajectoryParam
     } as LoadTrajectoryParams;
 }
 
-function resolveTrajectoryFormat(plugin: PluginContext, format: BuiltInTrajectoryFormat): BuiltInTrajectoryFormat {
+export function resolveTrajectoryFormat(plugin: PluginContext, format: BuiltInTrajectoryFormat): BuiltInTrajectoryFormat {
     try {
         if (plugin.dataFormats.get(format)) return format;
     } catch {
@@ -229,7 +233,7 @@ function stateTreeError(plugin: PluginContext): string | null {
 
 export async function loadSource(
     plugin: PluginContext,
-    source: Exclude<ResolvedSource, CoordinatesSource>,
+    source: Exclude<ResolvedSource, CoordinatesSource<ResolvedFile>>,
 ) {
     if (source.kind === 'empty') return null;
     if (source.kind === 'native') {

@@ -86,11 +86,16 @@ function fixture(t, overrides = {}) {
             clears: 0,
             disposals: 0,
             toasts: [],
+            layoutUpdates: [],
             clear: async () => { plugin.clears++; },
             commands: { dispatch: async (_command, toast) => { plugin.toasts.push(toast); } },
             dispose: () => { plugin.disposals++; },
             config: { set() {} },
-            layout: { setProps() {}, events: { updated: { next() {} } } },
+            layout: {
+                setProps() {},
+                updateProps(props) { plugin.layoutUpdates.push(props); },
+                events: { updated: { next() {} } },
+            },
             managers: {
                 structure: { hierarchy: { current: { structures: [] } } },
                 camera: { focusLoci() {} },
@@ -813,4 +818,177 @@ test('invalid initial representation selection script on coordinate trajectory p
         model.get('_shown').selection_error,
         /set_representations: Mol\* cannot translate the vmd selection "name and"/,
     );
+});
+
+test('CoordinatesSource resolves ServedFile model over loopback or requests inline bytes on failure, and live _show_panels calls layout.updateProps', async t => {
+    const realFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = realFetch; });
+
+    const fetchedUrls = [];
+    globalThis.fetch = async url => {
+        fetchedUrls.push(url);
+        if (url.startsWith('http://unreachable/')) throw new TypeError('Failed to fetch');
+        if (url.startsWith('http://foreign/')) return new Response('not anymol', { status: 200 });
+        if (url.endsWith('/file')) {
+            return new Response(THREE_ATOM_PDB, {
+                status: 200,
+                headers: { 'x-anymol-file': '1' },
+            });
+        }
+        return new Response(buildXtc([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6], [0.7, 0.8, 0.9]]), {
+            status: 200,
+            headers: { 'x-anymol-frame': '1', 'x-anymol-encoding': 'xtc' },
+        });
+    };
+
+    const coordLoads = [];
+    const f = fixture(t, {
+        loadCoordinates: async (_plugin, structureSource, getRequestedFrame, backend) => {
+            coordLoads.push(structureSource);
+            await backend.initialFrame;
+            const coordinates = new CoordinateFrames(3);
+            backend.render = { kind: 'loading', coordinates };
+            const frame = backend.initialFrameIndex(getRequestedFrame());
+            backend.commitFrame(frame, backend.frameAt(frame));
+            backend.render = {
+                kind: 'ready',
+                coordinates,
+                coordinateModel: { ref: 'coordinates' },
+                highlights: { update() {}, dispose() {} },
+            };
+            return backend;
+        },
+    });
+    const makeCoordSource = host => ({
+        kind: 'coordinates',
+        model: { url: `http://${host}/tok/file`, format: 'pdb', binary: false },
+        frame_count: 2,
+        atom_count: 3,
+        frames_data: new Uint8Array(),
+        frames_url: `http://${host}/tok/frames`,
+    });
+
+    // Unreachable and foreign ServedFile models request inline bytes without starting frame fetches.
+    for (const host of ['unreachable', 'foreign']) {
+        fetchedUrls.length = 0;
+        f.model.set('_file_request', false);
+        f.model.set('_source', makeCoordSource(host));
+        await f.viewer.idle();
+        assert.equal(f.model.get('_file_request'), true, `${host} triggers _file_request`);
+        assert.deepEqual(coordLoads, [], `${host} does not call loadCoordinates`);
+        assert.deepEqual(fetchedUrls, [`http://${host}/tok/file`], `${host} does not start frames_url fetch`);
+    }
+
+    // Reachable loopback ServedFile model resolves and streams XTC frames cleanly.
+    fetchedUrls.length = 0;
+    f.model.set('_file_request', false);
+    f.model.set('_source', makeCoordSource('kernel'));
+    await f.viewer.idle();
+    assert.equal(f.model.get('_file_request'), false);
+    assert.equal(coordLoads.length, 1);
+    assert.equal(coordLoads[0].kind, 'data');
+    assert.equal(coordLoads[0].data, THREE_ATOM_PDB);
+    assert.equal(coordLoads[0].format, 'pdb');
+    assert.ok(fetchedUrls.includes('http://kernel/tok/file'));
+    assert.ok(fetchedUrls.includes('http://kernel/tok/frames/0'));
+
+    // Live _show_panels toggle invokes layout.updateProps (so Mol* React Layout re-renders).
+    f.model.set('_show_panels', true);
+    f.model.set('_show_panels', false);
+    assert.deepEqual(f.plugins[0].layoutUpdates, [
+        { showControls: true },
+        { showControls: false },
+    ]);
+});
+
+test('loadTrajectoryStructure handles uppercase structure formats on CoordinatesSource', async t => {
+    const coords = new Float32Array([
+        1.0, 2.5, 3.1,
+        2.0, 2.0, 3.4,
+        3.0, 3.0, 3.0,
+    ]);
+    let realPlugin = null;
+    const model = modelFixture({
+        _width: '100%',
+        _height: 'auto',
+        _source: {
+            kind: 'coordinates',
+            model: { data: new TextEncoder().encode(THREE_ATOM_PDB), format: 'PDB', binary: false },
+            frame_count: 1,
+            atom_count: 3,
+            frames_data: new Uint8Array(coords.buffer),
+            frames_url: null,
+        },
+        _show_panels: false,
+        _controls: true,
+        _background: null,
+        _native_frame_count: 0,
+        _file_request: false,
+        frame: 0,
+        displayed_frame: -1,
+        playing: false,
+        _playback_loop: false,
+        _playback_interval_ms: 1000 / 30,
+        _representations: { revision: 0, keep_defaults: false, items: [] },
+        _colors: { revision: 0, items: [], non_selected_color: null },
+        _tooltips: { revision: 0, items: [] },
+        _measurements: { revision: 0, items: [] },
+        _interactions: { revision: 0, items: [] },
+        _focus: { revision: 0, seq: 0, selections: 'all' },
+        _camera: { revision: 0, seq: 0, snapshot: {}, duration_ms: 0 },
+        _viewport: { revision: 0, settings: {} },
+        _viewport_state: {},
+        camera: {},
+        viewer_error: {},
+        _revision: 0,
+        _shown: {},
+    });
+    const bound = bindModelViewer(model, {
+        controls: { update() {}, dispose() {} },
+        createPlugin: async () => {
+            const p = new PluginContext(DefaultPluginSpec());
+            await p.init();
+            realPlugin = p;
+            return p;
+        },
+    });
+    t.after(() => bound.dispose());
+
+    await bound.start();
+    await bound.viewer.idle();
+    assert.equal(model.get('_shown').status, 'ready');
+    const loadedModel = realPlugin.managers.structure.hierarchy.current.structures[0].cell.obj.data.models[0];
+    assertCoordsNear(loadedModel, [[1.0, 2.0, 3.0], [2.5, 2.0, 3.0], [3.1, 3.4, 3.0]], 'uppercase PDB coordinates');
+});
+
+test('setAppearance({ showPanels: true }) while createPlugin is pending applies layout.updateProps on resolve', async t => {
+    const creation = deferred();
+    const started = deferred();
+    const seenArgs = [];
+    const f = fixture(t, {
+        createPlugin: async showPanels => {
+            seenArgs.push(showPanels);
+            started.resolve();
+            return creation.promise;
+        },
+    });
+
+    const initial = f.start();
+    await started.promise;
+    assert.deepEqual(seenArgs, [false]);
+
+    f.viewer.setAppearance({ showPanels: true });
+    const plugin = f.makePlugin();
+    plugin.layout.state = { showControls: false };
+    creation.resolve(plugin);
+    await initial;
+    await f.viewer.idle();
+
+    assert.deepEqual(plugin.layoutUpdates, [{ showControls: true }]);
+
+    f.viewer.setAppearance({ showPanels: false });
+    assert.deepEqual(plugin.layoutUpdates, [
+        { showControls: true },
+        { showControls: false },
+    ]);
 });
