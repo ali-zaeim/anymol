@@ -3,17 +3,12 @@
 // Run after updating dependencies: node js/tools/third-party-notices.mjs
 import { existsSync } from 'node:fs';
 import { readdir, readFile, writeFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as esbuild from 'esbuild';
-import {
-    glslMinifyPlugin,
-    lightweightMarkdownPlugin,
-} from './esbuild-plugins.mjs';
+import { lightweightMarkdownPlugin } from './esbuild-plugins.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
-const require = createRequire(import.meta.url);
 
 async function findPackageRoot(inputRelPath) {
     let dir = dirname(resolve(root, inputRelPath));
@@ -91,7 +86,6 @@ async function readLicenseTexts(pkgDir) {
 }
 
 export async function generateThirdPartyNotices() {
-    const hasVscode = existsSync(join(root, 'vscode/src/extension.ts'));
     const tasks = [
         esbuild.build({
             entryPoints: [
@@ -105,11 +99,11 @@ export async function generateThirdPartyNotices() {
             metafile: true,
             format: 'esm',
             platform: 'browser',
-            plugins: [glslMinifyPlugin(), lightweightMarkdownPlugin()],
+            plugins: [lightweightMarkdownPlugin()],
             logLevel: 'silent',
         }),
     ];
-    if (hasVscode) {
+    if (existsSync(join(root, 'vscode/src/extension.ts'))) {
         tasks.push(
             esbuild.build({
                 entryPoints: [
@@ -131,6 +125,8 @@ export async function generateThirdPartyNotices() {
                 entryPoints: [
                     join(root, 'vscode/src/webview.ts'),
                     join(root, 'vscode/src/webview.css'),
+                    join(root, 'vscode/src/molstar-light.css'),
+                    join(root, 'vscode/src/molstar-dark.css'),
                 ],
                 outdir: join(root, 'dist-meta-vscode-webview'),
                 bundle: true,
@@ -141,7 +137,6 @@ export async function generateThirdPartyNotices() {
                 platform: 'browser',
                 target: 'es2022',
                 plugins: [
-                    glslMinifyPlugin(),
                     lightweightMarkdownPlugin(),
                 ],
                 logLevel: 'silent',
@@ -150,24 +145,15 @@ export async function generateThirdPartyNotices() {
     }
     const builds = await Promise.all(tasks);
 
-    const extraInputs = hasVscode
-        ? [
-            require.resolve('molstar/build/viewer/theme/light.css'),
-            require.resolve('molstar/build/viewer/theme/dark.css'),
-        ]
-        : [];
-
     const packageMap = new Map();
-    const inputPaths = [
-        ...builds.flatMap(result => Object.keys(result.metafile.inputs)),
-        ...extraInputs,
-    ];
-    for (const inputPath of inputPaths) {
-        if (!inputPath.includes('node_modules/') && !inputPath.includes('node_modules\\')) continue;
-        const { dir, pkg } = await findPackageRoot(inputPath);
-        const key = `${pkg.name}@${pkg.version}`;
-        if (!packageMap.has(key)) {
-            packageMap.set(key, { dir, pkg });
+    for (const result of builds) {
+        for (const inputPath of Object.keys(result.metafile.inputs)) {
+            if (!inputPath.includes('node_modules/') && !inputPath.includes('node_modules\\')) continue;
+            const { dir, pkg } = await findPackageRoot(inputPath);
+            const key = `${pkg.name}@${pkg.version}`;
+            if (!packageMap.has(key)) {
+                packageMap.set(key, { dir, pkg });
+            }
         }
     }
 

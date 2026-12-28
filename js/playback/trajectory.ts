@@ -1,10 +1,13 @@
+import type { Cell } from 'molstar/lib/mol-math/geometry/spacegroup/cell.js';
 import type { Frame, Time } from 'molstar/lib/mol-model/structure/coordinates/coordinates';
+import { cellFromParams, getCoordinatesCell } from '../codec.ts';
 
 export interface CoordinateFrame extends Frame {
     time: Time;
     x: Float32Array;
     y: Float32Array;
     z: Float32Array;
+    cell?: Cell;
 }
 
 export type DeferredCoordinates = Float32Array | (() => Float32Array);
@@ -206,8 +209,9 @@ export class CoordinateFrames {
         }
     }
 
-    get(index: number, coordinates: Float32Array): CoordinateFrame {
+    get(index: number, coordinates: Float32Array, cell?: Cell): CoordinateFrame {
         const n = this.atomCount;
+        const frameCell = cell ?? cellFromParams(getCoordinatesCell(coordinates));
         if (!this.ordering) {
             return {
                 elementCount: n,
@@ -215,6 +219,7 @@ export class CoordinateFrames {
                 x: coordinates.subarray(0, n),
                 y: coordinates.subarray(n, 2 * n),
                 z: coordinates.subarray(2 * n, 3 * n),
+                ...(frameCell ? { cell: frameCell } : {}),
                 xyzOrdering: { isIdentity: true, frozen: true },
             };
         }
@@ -233,6 +238,8 @@ export class CoordinateFrames {
         } else {
             frame.time = { value: index, unit: 'step' };
         }
+        if (frameCell) frame.cell = frameCell;
+        else delete frame.cell;
         const fx = frame.x;
         const fy = frame.y;
         const fz = frame.z;

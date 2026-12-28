@@ -171,6 +171,16 @@ export function mountWebviewApp(
         pendingFrameRequests.clear();
     }
 
+    function syncStylesheets() {
+        const dark = isDarkDocument(doc);
+        const lightLink = doc.getElementById('anymol-theme-light') as HTMLLinkElement | null;
+        const darkLink = doc.getElementById('anymol-theme-dark') as HTMLLinkElement | null;
+        if (lightLink && darkLink) {
+            lightLink.disabled = dark;
+            darkLink.disabled = !dark;
+        }
+    }
+
     function syncBackground() {
         const background = config.background === 'molstar'
             ? null
@@ -182,6 +192,7 @@ export function mountWebviewApp(
 
     function syncTheme() {
         if (disposed) return;
+        syncStylesheets();
         syncBackground();
     }
 

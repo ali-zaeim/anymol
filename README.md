@@ -62,7 +62,7 @@ Scene methods (`set_representations`, `set_colors`, `set_tooltips`, `set_measure
 
 ## Trajectories
 
-Stream or preload coordinates from **MDAnalysis** or **MDTraj**, or open topology + trajectory files directly:
+Stream or preload coordinates from **MDAnalysis** or **MDTraj**, or stream local topology + trajectory files (`.xtc`, `.dcd`, `.trr`, `.nc`/`.nctraj`, `.lammpstrj`) out-of-core with per-frame unit cells:
 
 ```python
 import MDAnalysis as mda
@@ -93,7 +93,7 @@ view = MolView(GRO, trajectory=XTC)
 view
 ```
 
-Use the draggable viewport player or control playback from Python (`view.play()`, `view.pause()`, `view.set_frame(10)`, `view.step_frame(1)`).
+Use the draggable viewport player or control playback from Python (`view.play()`, `view.pause()`, `view.set_frame(10)`, `view.step_frame(1)`). Set `ANYMOL_INLINE_ESM=1` before creating Jupyter views when exporting notebooks to offline static HTML (`nbconvert`).
 
 ## Linked Plotly panels
 

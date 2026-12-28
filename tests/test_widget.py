@@ -2174,6 +2174,11 @@ def test_bundle_shim_dedup_gating_and_message_protocol(monkeypatch):
         assert len(state["_esm"]) < 10_000
         assert state["_css"] == ""
         assert _bundle.bundle_hash() in state["_esm"]
+        assert (
+            "Timed out loading Anymol viewer bundle (no active Python kernel). "
+            "Set ANYMOL_INLINE_ESM=1 before creating views for static HTML export."
+            in state["_esm"]
+        )
 
         sent = []
         view.send = lambda msg, buffers=None: sent.append((msg, buffers))
@@ -2339,7 +2344,6 @@ def test_streamer_fd_reuse_safety_and_fifo_nonblocking(tmp_path, monkeypatch):
         with monkeypatch.context() as mp:
             if simulate_windows:
                 mp.setattr(_streamers, "_HAS_PREAD", False)
-                mp.setattr(_streamers, "_HAS_PREADV", False)
                 mp.setattr(_streamers.LocalTrajectoryStreamer, "lock_free", False)
             errors: list[str] = []
             for _ in range(12):
@@ -2721,3 +2725,353 @@ def test_sources_frame_header_validation_and_molview_subclass_and_init_cleanup(
     with pytest.raises(OSError) as exc_info:
         os.fstat(opened_fds[0])
     assert exc_info.value.errno == errno.EBADF
+
+
+def test_streamer_per_frame_unit_cell_passthrough(tmp_path):
+    """Streamers emit accurate per-frame unit cells over both HTTP and comm."""
+    import math
+    import struct
+
+    mda = pytest.importorskip("MDAnalysis")
+    df = pytest.importorskip("MDAnalysisTests.datafiles")
+    from anymol import _streamers
+
+    def _parse_cell_hdr(val: str) -> list[float]:
+        parts = [float(x) for x in val.split(",")]
+        assert len(parts) == 6
+        return parts
+
+    # 1. DCD: real triclinic CHARMM C36, NAMD cosine, orthogonal cosine, and boxless.
+    for dcd_file in (df.DCD_TRICLINIC, df.DCD_NAMD_TRICLINIC, df.waterDCD):
+        ref = mda.coordinates.DCD.DCDReader(dcd_file)
+        s = _streamers.open_trajectory_streamer(dcd_file, "dcd")
+        assert s is not None
+        try:
+            for idx in (0, min(1, len(ref) - 1)):
+                ref_dims = [float(x) for x in ref[idx].dimensions]
+                wire = s.read_wire_frame(idx)
+                assert wire is not None
+                headers, _ = wire
+                assert "X-Anymol-Cell" in headers
+                assert _parse_cell_hdr(headers["X-Anymol-Cell"]) == pytest.approx(
+                    ref_dims, abs=1e-4, rel=1e-5
+                )
+                comm = s.read(idx)
+                assert comm is not None
+                meta, _ = comm
+                assert meta["cell"] == pytest.approx(ref_dims, abs=1e-4, rel=1e-5)
+        finally:
+            s.close()
+            ref.close()
+
+    boxless_dcd = _streamers.open_trajectory_streamer(df.DCD, "dcd")
+    assert boxless_dcd is not None
+    try:
+        wire0 = boxless_dcd.read_wire_frame(0)
+        assert wire0 is not None
+        assert "X-Anymol-Cell" not in wire0[0]
+        comm0 = boxless_dcd.read(0)
+        assert comm0 is not None
+        assert "cell" not in comm0[0]
+    finally:
+        boxless_dcd.close()
+
+    # Synthetic DCD: NAMD 2.5 direct degrees on frame 0 and zeroed box on frame 1.
+    raw_deg_dcd = bytearray(
+        _build_synthetic_dcd(
+            [
+                [(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)],
+                [(7.0, 8.0, 9.0), (10.0, 11.0, 12.0)],
+            ],
+            extra_block=True,
+        )
+    )
+    # Header (92) + title (92) + natom (12) = 196; frame 0 extra block at 200..248.
+    struct.pack_into("<6d", raw_deg_dcd, 200, 40.0, 85.0, 50.0, 80.0, 75.0, 60.0)
+    # Frame stride = 56 (extra) + 3 * (8 + 8) = 104; frame 1 extra block at 304..352.
+    struct.pack_into("<6d", raw_deg_dcd, 304, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    deg_dcd_path = tmp_path / "namd_deg.dcd"
+    deg_dcd_path.write_bytes(bytes(raw_deg_dcd))
+    deg_s = _streamers.open_trajectory_streamer(deg_dcd_path, "dcd")
+    assert deg_s is not None
+    try:
+        wire0 = deg_s.read_wire_frame(0)
+        assert wire0 is not None
+        assert _parse_cell_hdr(wire0[0]["X-Anymol-Cell"]) == pytest.approx(
+            [40.0, 50.0, 60.0, 75.0, 80.0, 85.0], abs=1e-5
+        )
+        comm0 = deg_s.read(0)
+        assert comm0 is not None
+        assert comm0[0]["cell"] == pytest.approx(
+            [40.0, 50.0, 60.0, 75.0, 80.0, 85.0], abs=1e-5
+        )
+        wire1 = deg_s.read_wire_frame(1)
+        assert wire1 is not None
+        assert "X-Anymol-Cell" not in wire1[0]
+        comm1 = deg_s.read(1)
+        assert comm1 is not None
+        assert "cell" not in comm1[0]
+    finally:
+        deg_s.close()
+
+    # 2. TRR (triclinic GRO+TRR): HTTP loopback (with CORS expose) + WebSocket comm.
+    u_trr = mda.Universe(df.GRO, df.TRR)
+    trr_view = MolView(df.GRO, trajectory=df.TRR)
+    try:
+        comm_replies: list[tuple[dict, list]] = []
+        trr_view.send = lambda msg, buffers=None: comm_replies.append(
+            (msg, buffers or [])
+        )
+        for idx in (0, 1):
+            expected = [float(x) for x in u_trr.trajectory[idx].dimensions]
+            status, headers, _ = _loopback_request(
+                f"{trr_view._source['frames_url']}/{idx}"
+            )
+            assert status == 200
+            assert "X-Anymol-Cell" in headers.get("access-control-expose-headers", "")
+            assert "x-anymol-cell" in headers
+            assert _parse_cell_hdr(headers["x-anymol-cell"]) == pytest.approx(
+                expected, abs=1e-4, rel=1e-5
+            )
+
+            comm_replies.clear()
+            trr_view._handle_trajectory_message(
+                trr_view,
+                {
+                    "type": "trajectory_frame_request",
+                    "request_id": f"trr-{idx}",
+                    "frame": idx,
+                },
+                [],
+            )
+            assert len(comm_replies) == 1
+            msg, _ = comm_replies[0]
+            assert msg["cell"] == pytest.approx(expected, abs=1e-4, rel=1e-5)
+    finally:
+        trr_view.close()
+        u_trr.trajectory.close()
+
+    # 3. NetCDF (PRMncdf+NCDF): HTTP loopback + WebSocket comm, plus synthetic lengths-only.
+    u_nc = mda.Universe(df.PRMncdf, df.NCDF)
+    nc_view = MolView(df.PRMncdf, trajectory=df.NCDF, trajectory_format="nctraj")
+    try:
+        comm_replies = []
+        nc_view.send = lambda msg, buffers=None: comm_replies.append(
+            (msg, buffers or [])
+        )
+        for idx in (0, 1):
+            expected = [float(x) for x in u_nc.trajectory[idx].dimensions]
+            status, headers, _ = _loopback_request(
+                f"{nc_view._source['frames_url']}/{idx}"
+            )
+            assert status == 200
+            assert "x-anymol-cell" in headers
+            assert _parse_cell_hdr(headers["x-anymol-cell"]) == pytest.approx(
+                expected, abs=1e-4, rel=1e-5
+            )
+
+            comm_replies.clear()
+            nc_view._handle_trajectory_message(
+                nc_view,
+                {
+                    "type": "trajectory_frame_request",
+                    "request_id": f"nc-{idx}",
+                    "frame": idx,
+                },
+                [],
+            )
+            assert len(comm_replies) == 1
+            msg, _ = comm_replies[0]
+            assert msg["cell"] == pytest.approx(expected, abs=1e-4, rel=1e-5)
+    finally:
+        nc_view.close()
+        u_nc.trajectory.close()
+
+    # Synthetic NetCDF v3 with cell_lengths only (no cell_angles -> defaults to 90 deg).
+    def _nc_str(name: str) -> bytes:
+        raw = name.encode("ascii")
+        return struct.pack(">I", len(raw)) + raw + (b"\x00" * ((-len(raw)) & 3))
+
+    nc_hdr = bytearray(b"CDF\x02")
+    nc_hdr.extend(struct.pack(">I", 2))  # 2 frames
+    nc_hdr.extend(struct.pack(">II", 10, 4))  # 4 dims
+    nc_hdr.extend(_nc_str("frame") + struct.pack(">I", 0))
+    nc_hdr.extend(_nc_str("atom") + struct.pack(">I", 2))
+    nc_hdr.extend(_nc_str("spatial") + struct.pack(">I", 3))
+    nc_hdr.extend(_nc_str("cell_spatial") + struct.pack(">I", 3))
+    nc_hdr.extend(struct.pack(">II", 0, 0))  # no global attrs
+    nc_hdr.extend(struct.pack(">II", 11, 2))  # 2 vars
+    # coordinates(frame, atom, spatial): float32, vsize = 24
+    nc_hdr.extend(_nc_str("coordinates"))
+    nc_hdr.extend(struct.pack(">IIII", 3, 0, 1, 2))
+    nc_hdr.extend(struct.pack(">II", 0, 0))
+    nc_hdr.extend(struct.pack(">II", 5, 24))
+    coords_off_pos = len(nc_hdr)
+    nc_hdr.extend(b"\x00" * 8)
+    # cell_lengths(frame, cell_spatial): float64, vsize = 24
+    nc_hdr.extend(_nc_str("cell_lengths"))
+    nc_hdr.extend(struct.pack(">III", 2, 0, 3))
+    nc_hdr.extend(struct.pack(">II", 0, 0))
+    nc_hdr.extend(struct.pack(">II", 6, 24))
+    cell_off_pos = len(nc_hdr)
+    nc_hdr.extend(b"\x00" * 8)
+    data_start = len(nc_hdr)
+    struct.pack_into(">Q", nc_hdr, coords_off_pos, data_start)
+    struct.pack_into(">Q", nc_hdr, cell_off_pos, data_start + 24)
+    # Record 0
+    nc_hdr.extend(struct.pack(">6f", 1.0, 2.0, 3.0, 4.0, 5.0, 6.0))
+    nc_hdr.extend(struct.pack(">3d", 25.5, 30.25, 40.75))
+    # Record 1
+    nc_hdr.extend(struct.pack(">6f", 7.0, 8.0, 9.0, 10.0, 11.0, 12.0))
+    nc_hdr.extend(struct.pack(">3d", 26.0, 31.0, 41.0))
+
+    nc_len_path = tmp_path / "lengths_only.nc"
+    nc_len_path.write_bytes(bytes(nc_hdr))
+    nc_len_s = _streamers.open_trajectory_streamer(nc_len_path, "nctraj")
+    assert nc_len_s is not None
+    try:
+        for idx, expected in (
+            (0, [25.5, 30.25, 40.75, 90.0, 90.0, 90.0]),
+            (1, [26.0, 31.0, 41.0, 90.0, 90.0, 90.0]),
+        ):
+            wire = nc_len_s.read_wire_frame(idx)
+            assert wire is not None
+            assert _parse_cell_hdr(wire[0]["X-Anymol-Cell"]) == pytest.approx(
+                expected, abs=1e-5
+            )
+            comm = nc_len_s.read(idx)
+            assert comm is not None
+            assert comm[0]["cell"] == pytest.approx(expected, abs=1e-5)
+    finally:
+        nc_len_s.close()
+
+    # 4. LAMMPS: triclinic frame 0 and orthogonal frame 1.
+    lammps_path = tmp_path / "cells.lammpstrj"
+    lammps_path.write_text(
+        "ITEM: TIMESTEP\n"
+        "0\n"
+        "ITEM: NUMBER OF ATOMS\n"
+        "2\n"
+        "ITEM: BOX BOUNDS xy xz yz pp pp pp\n"
+        "0.0 15.0 5.0\n"
+        "0.0 10.0 0.0\n"
+        "0.0 10.0 0.0\n"
+        "ITEM: ATOMS id x y z\n"
+        "1 1.0 2.0 3.0\n"
+        "2 4.0 5.0 6.0\n"
+        "ITEM: TIMESTEP\n"
+        "1\n"
+        "ITEM: NUMBER OF ATOMS\n"
+        "2\n"
+        "ITEM: BOX BOUNDS pp pp pp\n"
+        "0.0 12.0\n"
+        "1.0 16.0\n"
+        "-2.0 16.0\n"
+        "ITEM: ATOMS id x y z\n"
+        "1 2.0 3.0 4.0\n"
+        "2 5.0 6.0 7.0\n",
+        encoding="utf-8",
+    )
+    lmp_s = _streamers.open_trajectory_streamer(lammps_path, "lammpstrj")
+    assert lmp_s is not None
+    try:
+        expected_tric = [
+            10.0,
+            math.sqrt(125.0),
+            10.0,
+            90.0,
+            90.0,
+            math.degrees(math.acos(1.0 / math.sqrt(5.0))),
+        ]
+        wire0 = lmp_s.read_wire_frame(0)
+        assert wire0 is not None
+        assert _parse_cell_hdr(wire0[0]["X-Anymol-Cell"]) == pytest.approx(
+            expected_tric, abs=1e-5
+        )
+        comm0 = lmp_s.read(0)
+        assert comm0 is not None
+        assert comm0[0]["cell"] == pytest.approx(expected_tric, abs=1e-5)
+
+        expected_orth = [12.0, 15.0, 18.0, 90.0, 90.0, 90.0]
+        wire1 = lmp_s.read_wire_frame(1)
+        assert wire1 is not None
+        assert _parse_cell_hdr(wire1[0]["X-Anymol-Cell"]) == pytest.approx(
+            expected_orth, abs=1e-5
+        )
+        comm1 = lmp_s.read(1)
+        assert comm1 is not None
+        assert comm1[0]["cell"] == pytest.approx(expected_orth, abs=1e-5)
+    finally:
+        lmp_s.close()
+
+
+def test_molview_preload_inlines_local_files_and_validates(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from MDAnalysis.tests import datafiles as df
+
+    files_before = dict(_sources._files)
+    streams_before = dict(_sources._streams)
+
+    # 1. Local topology + trajectory with preload=True embeds both inline as NativeSource
+    #    without opening a streamer or registering loopback HTTP URLs.
+    xtc_view = MolView(df.GRO, trajectory=df.XTC, preload=True)
+    try:
+        assert xtc_view._source["kind"] == "native"
+        assert xtc_view._trajectory_provider is None
+        assert "data" in xtc_view._source["model"]
+        assert "url" not in xtc_view._source["model"]
+        assert xtc_view._source["model"]["data"] == pathlib.Path(df.GRO).read_bytes()
+        assert "data" in xtc_view._source["coordinates"]
+        assert "url" not in xtc_view._source["coordinates"]
+        assert (
+            xtc_view._source["coordinates"]["data"] == pathlib.Path(df.XTC).read_bytes()
+        )
+        assert _sources._files == files_before
+        assert _sources._streams == streams_before
+    finally:
+        xtc_view.close()
+
+    # 2. Single local structure with preload=True embeds model bytes inline.
+    pdb_path = tmp_path / "mini.pdb"
+    pdb_path.write_text("ATOM      1  CA  ALA A   1       0.000   0.000   0.000\nEND\n")
+    struct_view = MolView(pdb_path, preload=True)
+    try:
+        assert struct_view._source["kind"] == "structure"
+        assert struct_view._source["model"]["data"] == pdb_path.read_bytes()
+        assert "url" not in struct_view._source["model"]
+        assert _sources._files == files_before
+    finally:
+        struct_view.close()
+
+    # 3. Mixed in-memory topology + local trajectory with preload=True embeds trajectory inline.
+    mixed_view = MolView(
+        content=pathlib.Path(df.PSF).read_text(encoding="utf-8"),
+        format="psf",
+        trajectory=df.DCD2,
+        preload=True,
+    )
+    try:
+        assert mixed_view._source["kind"] == "native"
+        assert mixed_view._trajectory_provider is None
+        assert (
+            mixed_view._source["coordinates"]["data"]
+            == pathlib.Path(df.DCD2).read_bytes()
+        )
+        assert _sources._files == files_before
+    finally:
+        mixed_view.close()
+
+    # 4. Validation errors and inline size limit.
+    with pytest.raises(TypeError, match="preload"):
+        MolView(pdb_path, preload="yes")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="`topology` or `content`"):
+        MolView(preload=True)
+    with pytest.raises(ValueError, match="pdb_id"):
+        MolView(pdb_id="5g53", preload=True)
+
+    monkeypatch.setattr(_sources, "_MAX_INLINE_BYTES", 8)
+    with pytest.raises(ValueError, match="inline transport limit"):
+        MolView(pdb_path, preload=True)
+    assert _sources._files == files_before
+    assert _sources._streams == streams_before

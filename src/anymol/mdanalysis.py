@@ -47,25 +47,39 @@ _open_readers: weakref.WeakSet[_ReaderFrames] = weakref.WeakSet()
 _CHARGE_SUFFIX_RE = re.compile(r"\d*[+-]\d*$")
 _TRAILING_DIGIT_CHARGE_RE = re.compile(r"(?:\d*[+-]\d*|\d+)$")
 
-_VIRTUAL_SITE_NAMES = frozenset(
+_VIRTUAL_SITE_RE = re.compile(
+    r"^(?:MW|EP\d*|EPW|LP\d*|VS\d*|DUM\d*|DM[1-6]|DRUD|DUMMY)$"
+)
+_WATER_VIRTUAL_SITE_NAMES = frozenset({"OM", "M"})
+_WATER_RESNAMES = frozenset(
     {
-        "MW",
-        "EPW",
-        "LP1",
-        "LP2",
-        "M",
-        "OM",
-        "VS",
-        "DRUD",
-        "DM1",
-        "DM2",
-        "DM3",
-        "DM4",
-        "DM5",
-        "DM6",
-        "DUMMY",
+        "HOH",
+        "WAT",
+        "SOL",
+        "DOD",
+        "H2O",
+        "OH2",
+        "TIP",
+        "TIP3",
+        "TIP3P",
+        "TIP4",
+        "TIP4P",
+        "TIP4PEW",
+        "T4P",
+        "T4E",
+        "TIP5",
+        "TIP5P",
+        "SPC",
+        "SPCE",
+        "OPC",
+        "OPC3",
+        "SWM4",
+        "SWM4NDP",
+        "SWM6",
     }
 )
+_SINGLE_ATOM_ION_COMPS: dict[str, str] = {"CA2": "CA", "RUB": "RB"}
+_UNITED_ATOM_CARBON_NAMES = frozenset({"CS1", "CS2"})
 _TWO_LETTER_ION_ELEMENTS = frozenset(
     {
         "CA",
@@ -645,14 +659,19 @@ def _try_sybyl_types(
                 return None
     t_codes: Optional[np.ndarray] = None
     if not has_dot:
-        if has_ambiguous_bare and comp_table is not None:
-            if any(c.strip().upper() in _STANDARD_POLYMER_COMPS for c in comp_table):
+        has_real_masses = has_positive_masses and masses_arr is not None
+        if has_ambiguous_bare:
+            if not has_real_masses or (
+                comp_table is not None
+                and any(
+                    c.strip().upper() in _STANDARD_POLYMER_COMPS for c in comp_table
+                )
+            ):
                 return None
-        if has_lower_two_letter and not (
-            has_positive_masses and masses_arr is not None
-        ):
+        if has_lower_two_letter and not has_real_masses:
             return None
-        if has_positive_masses and masses_arr is not None:
+        if has_real_masses:
+            assert masses_arr is not None
             pos_mass = np.isfinite(masses_arr) & (masses_arr > 0.0)
             if t_enc is None:
                 entry = t_table[0]
@@ -735,14 +754,45 @@ def _comp_needs_element_context(comp_id: str) -> bool:
     return base in _TWO_LETTER_ION_ELEMENTS
 
 
-def _guess_element_from_name(name: str, comp_id: str, guesser: Any) -> str:
+def _single_atom_res_mask(
+    atoms: Any, resindices: Optional[np.ndarray], is_full: bool
+) -> Optional[np.ndarray]:
+    if resindices is None:
+        return None
+    res_arr = np.asarray(resindices)
+    if res_arr.dtype.kind not in ("i", "u") or len(res_arr) == 0:
+        return None
+    if is_full:
+        all_res = res_arr
+    else:
+        universe = getattr(atoms, "universe", None)
+        u_atoms = getattr(universe, "atoms", None) if universe is not None else None
+        raw_all = _atom_values(u_atoms, "resindices") if u_atoms is not None else None
+        all_res = np.asarray(raw_all) if raw_all is not None else res_arr
+    if all_res.dtype.kind not in ("i", "u") or len(all_res) == 0:
+        return None
+    if int(all_res.min()) < 0:
+        return None
+    counts = np.bincount(all_res)
+    if int(res_arr.max()) >= len(counts):
+        return None
+    return counts[res_arr] == 1
+
+
+def _guess_element_from_name(
+    name: str, comp_id: str, guesser: Any, *, is_single_atom: bool = False
+) -> str:
     nu = name.strip().upper()
     if not nu:
         return "X"
-    if nu in _VIRTUAL_SITE_NAMES:
+    if _VIRTUAL_SITE_RE.match(nu):
         return "X"
     cu = comp_id.strip().upper()
     if cu:
+        if nu in _WATER_VIRTUAL_SITE_NAMES and cu in _WATER_RESNAMES:
+            return "X"
+        if is_single_atom and cu in _SINGLE_ATOM_ION_COMPS:
+            return _SINGLE_ATOM_ION_COMPS[cu]
         if cu == "CPT" and nu.startswith("PT"):
             return "PT"
         if cu in {"COB", "B12", "CNC"} and nu.startswith("CO"):
@@ -758,6 +808,8 @@ def _guess_element_from_name(name: str, comp_id: str, guesser: Any) -> str:
             name_base = _TRAILING_DIGIT_CHARGE_RE.sub("", nu)
             if name_base == comp_base:
                 return comp_base
+    if nu in _UNITED_ATOM_CARBON_NAMES:
+        return "C"
     if len(nu) >= 3 and nu[0] == "N" and nu[-1] == "A" and nu[1:-1].isdigit():
         return "N"
     return normalize_element_symbol(str(guesser.guess_atom_element(nu)))
@@ -810,6 +862,7 @@ def _mda_names_and_elements(
     top: Any,
     is_full: bool,
     comp_col: Any,
+    resindices: Optional[np.ndarray] = None,
 ) -> tuple[Any, PreEncodedStringColumn]:
     """Resolve atom names and element symbols once without double-encoding."""
     from MDAnalysis.guesser.default_guesser import DefaultGuesser
@@ -922,11 +975,37 @@ def _mda_names_and_elements(
             inferred_col = _elements_from_masses(masses_arr)
         else:
             guesser = DefaultGuesser(None)
-            needs_context = any(_comp_needs_element_context(c) for c in comp_table)
-            if not needs_context or comp_enc is None:
+            has_single_ion = any(
+                c.strip().upper() in _SINGLE_ATOM_ION_COMPS for c in comp_table
+            )
+            has_water_vs = any(
+                n.strip().upper() in _WATER_VIRTUAL_SITE_NAMES for n in name_table
+            ) and any(c.strip().upper() in _WATER_RESNAMES for c in comp_table)
+            needs_context = (
+                has_single_ion
+                or has_water_vs
+                or any(_comp_needs_element_context(c) for c in comp_table)
+            )
+            single_mask: Optional[np.ndarray] = (
+                _single_atom_res_mask(atoms, resindices, is_full)
+                if has_single_ion
+                else None
+            )
+            uniform_single = single_mask is None or (
+                bool(np.all(single_mask)) or not bool(np.any(single_mask))
+            )
+            if not needs_context or (comp_enc is None and uniform_single):
                 ctx_comp = comp_table[0] if needs_context else ""
+                is_single = (
+                    bool(single_mask[0])
+                    if (needs_context and single_mask is not None)
+                    else False
+                )
                 guessed_per_name = [
-                    _guess_element_from_name(n, ctx_comp, guesser) for n in name_table
+                    _guess_element_from_name(
+                        n, ctx_comp, guesser, is_single_atom=is_single
+                    )
+                    for n in name_table
                 ]
                 g_table = sorted(set(guessed_per_name))
                 if len(g_table) == 1 or name_enc is None:
@@ -950,13 +1029,26 @@ def _mda_names_and_elements(
                 pair_keys = name_codes.astype(np.int64) * n_comp + comp_codes.astype(
                     np.int64
                 )
-                uniq_pairs, pair_inv = np.unique(pair_keys, return_inverse=True)
-                guessed_pairs = [
-                    _guess_element_from_name(
-                        name_table[p // n_comp], comp_table[p % n_comp], guesser
-                    )
-                    for p in uniq_pairs.tolist()
-                ]
+                if single_mask is None:
+                    uniq_pairs, pair_inv = np.unique(pair_keys, return_inverse=True)
+                    guessed_pairs = [
+                        _guess_element_from_name(
+                            name_table[p // n_comp], comp_table[p % n_comp], guesser
+                        )
+                        for p in uniq_pairs.tolist()
+                    ]
+                else:
+                    pair_keys = pair_keys * 2 + single_mask.astype(np.int64)
+                    uniq_pairs, pair_inv = np.unique(pair_keys, return_inverse=True)
+                    guessed_pairs = [
+                        _guess_element_from_name(
+                            name_table[(p // 2) // n_comp],
+                            comp_table[(p // 2) % n_comp],
+                            guesser,
+                            is_single_atom=bool(p & 1),
+                        )
+                        for p in uniq_pairs.tolist()
+                    ]
                 g_table = sorted(set(guessed_pairs))
                 if len(g_table) == 1:
                     inferred_col = PreEncodedStringColumn(g_table, None)
@@ -1139,7 +1231,9 @@ def _pack_atomgroup_topology(
         comp_col = PreEncodedStringColumn(
             *_encode_string_column(comp_col, atom_count, default="UNL")
         )
-    names_col, elements_col = _mda_names_and_elements(atoms, top, is_full, comp_col)
+    names_col, elements_col = _mda_names_and_elements(
+        atoms, top, is_full, comp_col, resindices=resindices
+    )
     chain_col = _mda_chains(atoms, top, is_full)
     ins_col = _fast_mda_residue_str_col(atoms, top, "icodes", resindices, default="")
 
@@ -1300,8 +1394,30 @@ def _open_isolated_reader(
             finally:
                 if had_refresh:
                     kwargs["refresh_offsets"] = saved_refresh
-        if reader is not None and reader is not trajectory:
-            return reader
+            if reader is not None and reader is not trajectory:
+                try:
+                    if hasattr(trajectory, "convert_units") and hasattr(
+                        reader, "convert_units"
+                    ):
+                        reader.convert_units = trajectory.convert_units
+                    traj_units = getattr(trajectory, "units", None)
+                    if isinstance(traj_units, dict) and traj_units != getattr(
+                        reader, "units", None
+                    ):
+                        reader.units = dict(traj_units)
+                    traj_scales = getattr(trajectory, "scale_factors", None)
+                    if isinstance(traj_scales, dict) and traj_scales != getattr(
+                        reader, "scale_factors", None
+                    ):
+                        reader.scale_factors = dict(traj_scales)
+                except Exception:
+                    if callable(getattr(reader, "close", None)):
+                        try:
+                            reader.close()
+                        except Exception:
+                            pass
+                    return None
+                return reader
     except Exception:
         return None
     return None
@@ -1438,6 +1554,13 @@ class _ReaderFrames:
                 not _has_transformations(self._trajectory)
                 and frames.step > 0
                 and type(reader).__name__ == "DCDReader"
+                and (
+                    not getattr(reader, "convert_units", False)
+                    or (
+                        isinstance(getattr(reader, "units", None), dict)
+                        and reader.units.get("length") == "Angstrom"
+                    )
+                )
             ):
                 self._last_isolated_frame = None
                 try:

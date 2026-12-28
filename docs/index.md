@@ -9,7 +9,7 @@ Interactive 3D molecular structures and trajectories for **marimo**, **Jupyter**
 
 - **Offline-bundled Mol* widget**: No CDN required—load PDBe entries, local files, or in-memory strings/bytes (such as RDKit MolBlocks or SDFs) with [`MolView`][anymol.MolView].
 - **Declarative, camera-preserving scenes**: Style [representations][anymol.MolView.set_representations], overpaint [colors][anymol.MolView.set_colors], add hover [tooltips][anymol.MolView.set_tooltips], measure [geometry][anymol.MolView.set_measurements], detect [non-covalent interactions][anymol.MolView.set_interactions], and capture/replay JSON-serializable [camera][anymol.MolView.get_camera] & [scene][anymol.MolView.get_scene] snapshots.
-- **Fast trajectory playback**: Stream or preload trajectories from [**MDAnalysis**][anymol.MolView.from_mdanalysis], [**MDTraj**][anymol.MolView.from_mdtraj], or [native topology + trajectory files][anymol.MolView], with live per-frame selections and contacts.
+- **Fast trajectory playback**: Stream or preload trajectories from [**MDAnalysis**][anymol.MolView.from_mdanalysis] or [**MDTraj**][anymol.MolView.from_mdtraj], or stream [local topology + trajectory files][anymol.MolView] out-of-core with per-frame unit cells and live per-frame selections and contacts.
 - **Linked Plotly figures**: Pair any Plotly scatter plot with a trajectory `MolView` using [`LinkedView`][anymol.LinkedView] for click-to-seek, live frame tracking, and click-to-focus.
 - **VS Code extension**: Click structure and trajectory files to inspect them directly in [VS Code](vscode.md), with disk-streamed multi-GB trajectory playback.
 
@@ -62,7 +62,7 @@ Scene methods ([`set_representations`][anymol.MolView.set_representations], [`se
 
 ### Trajectories
 
-Stream or preload coordinates from **MDAnalysis** ([`from_mdanalysis`][anymol.MolView.from_mdanalysis]) or **MDTraj** ([`from_mdtraj`][anymol.MolView.from_mdtraj]), or open topology + trajectory files directly:
+Stream or preload coordinates from **MDAnalysis** ([`from_mdanalysis`][anymol.MolView.from_mdanalysis]) or **MDTraj** ([`from_mdtraj`][anymol.MolView.from_mdtraj]), or stream local topology + trajectory files (`.xtc`, `.dcd`, `.trr`, `.nc`/`.nctraj`, `.lammpstrj`) out-of-core with per-frame unit cells:
 
 === "MDAnalysis"
 
@@ -89,7 +89,7 @@ Stream or preload coordinates from **MDAnalysis** ([`from_mdanalysis`][anymol.Mo
     view
     ```
 
-=== "Native files"
+=== "Local files"
 
     ```python
     from MDAnalysis.tests.datafiles import GRO, XTC
@@ -99,7 +99,7 @@ Stream or preload coordinates from **MDAnalysis** ([`from_mdanalysis`][anymol.Mo
     view
     ```
 
-Use the draggable viewport player or control playback from Python ([`play`][anymol.MolView.play], [`pause`][anymol.MolView.pause], [`set_frame`][anymol.MolView.set_frame], [`step_frame`][anymol.MolView.step_frame]).
+Use the draggable viewport player or control playback from Python ([`play`][anymol.MolView.play], [`pause`][anymol.MolView.pause], [`set_frame`][anymol.MolView.set_frame], [`step_frame`][anymol.MolView.step_frame]). Set `ANYMOL_INLINE_ESM=1` before creating Jupyter views when exporting notebooks to offline static HTML (`nbconvert`).
 
 ### Linked Plotly panels
 

@@ -1528,3 +1528,222 @@ test('dynamic secondary structure updates across frames and degenerate frame-0 d
     assert.deepEqual(Array.from(modelAtFrame1.atomicRanges.gapRanges), [8, 15]);
     assert.equal(modelAtFrame1.atomicRanges.polymerRanges.length, 4);
 });
+
+test('AMBER/CHARMM DNA & RNA CCD HETATM drugs stay non-polymer while real AMBER G-quadruplex DNA stays polymer', async () => {
+    const drugAtoms = ['C1', 'C2', 'C3', 'N1', 'O1'];
+    const drugElems = ['C', 'C', 'C', 'N', 'O'];
+    const rnaAtoms = ['P', "O3'", "C4'", "C3'", "O2'", "C1'", 'N9'];
+    const rnaElems = ['P', 'O', 'C', 'C', 'O', 'C', 'N'];
+    const dna5Atoms = ["C4'", "C3'", "O3'", "C1'", 'N9'];
+    const dna5Elems = ['C', 'C', 'O', 'C', 'N'];
+    const dnaAtoms = ['P', "C4'", "C3'", "O3'", "C1'", 'N9'];
+    const dnaElems = ['P', 'C', 'C', 'O', 'C', 'N'];
+
+    // 1. PDB with HETATM drugs colliding with AMBER_CHARMM_DNA_NAMES / AMBER_CHARMM_RNA_NAMES.
+    const hetBytes = packResidueList([
+        { chain: 'A', seq: 1, comp: 'ALA', recordType: 'ATOM', atoms: ['N', 'CA', 'C', 'O'], elements: ['N', 'C', 'C', 'O'] },
+        { chain: 'A', seq: 501, comp: 'DU5', recordType: 'HETATM', atoms: drugAtoms, elements: drugElems },
+        { chain: 'A', seq: 502, comp: 'DA5', recordType: 'HETATM', atoms: drugAtoms, elements: drugElems },
+        { chain: 'A', seq: 503, comp: 'DA3', recordType: 'HETATM', atoms: drugAtoms, elements: drugElems },
+        { chain: 'A', seq: 504, comp: 'DI3', recordType: 'HETATM', atoms: drugAtoms, elements: drugElems },
+        { chain: 'A', seq: 505, comp: 'DU3', recordType: 'HETATM', atoms: dna5Atoms, elements: dna5Elems },
+        { chain: 'A', seq: 506, comp: 'A5', recordType: 'HETATM', atoms: rnaAtoms, elements: rnaElems },
+        { chain: 'A', seq: 507, comp: 'C3', recordType: 'HETATM', atoms: rnaAtoms, elements: rnaElems },
+        { chain: 'A', seq: 508, comp: 'G5', recordType: 'HETATM', atoms: rnaAtoms, elements: rnaElems },
+    ]);
+    const hetModel = (await trajectoryFromColumnarTopology(hetBytes, syncCtx)).representative;
+    assert.equal(entityTypeForResidue(hetModel, 0).type, 'polymer');
+    for (let r = 1; r <= 8; r++) {
+        const info = entityTypeForResidue(hetModel, r);
+        assert.equal(info.type, 'non-polymer', `HETATM residue ${r} must stay non-polymer`);
+        assert.equal(info.molType, MoleculeType.Other, `HETATM residue ${r} must be MoleculeType.Other`);
+    }
+
+    // 2. Real AMBER G-quadruplex DNA (DA5/DG5/DG/DG3/DT3) classifies as DNA polymer (both chainless/no-HETATM and ATOM).
+    const gqResidues = [
+        { chain: 'A', seq: 1, comp: 'DA5', atoms: dna5Atoms, elements: dna5Elems },
+        { chain: 'A', seq: 2, comp: 'DG', atoms: dnaAtoms, elements: dnaElems },
+        { chain: 'A', seq: 3, comp: 'DG3', atoms: dnaAtoms, elements: dnaElems },
+        { chain: 'B', seq: 1, comp: 'DG5', atoms: dna5Atoms, elements: dna5Elems },
+        { chain: 'B', seq: 2, comp: 'DG', atoms: dnaAtoms, elements: dnaElems },
+        { chain: 'B', seq: 3, comp: 'DT3', atoms: ['P', "C4'", "C3'", "O3'", "C1'", 'N1'], elements: dnaElems },
+    ];
+    for (const withHet of [false, true]) {
+        const list = withHet
+            ? [
+                ...gqResidues.map(r => ({ ...r, recordType: 'ATOM' })),
+                { chain: 'C', seq: 501, comp: 'DU5', recordType: 'HETATM', atoms: drugAtoms, elements: drugElems },
+            ]
+            : gqResidues;
+        const model = (await trajectoryFromColumnarTopology(packResidueList(list), syncCtx)).representative;
+        for (let r = 0; r < gqResidues.length; r++) {
+            const info = entityTypeForResidue(model, r);
+            assert.equal(info.type, 'polymer', `${gqResidues[r].comp} (withHet=${withHet}) must be polymer`);
+            assert.equal(info.molType, MoleculeType.DNA, `${gqResidues[r].comp} (withHet=${withHet}) must be DNA`);
+        }
+        if (withHet) {
+            const du5 = entityTypeForResidue(model, gqResidues.length);
+            assert.equal(du5.type, 'non-polymer');
+            assert.equal(du5.molType, MoleculeType.Other);
+        }
+    }
+});
+
+test('expanded cofactors demote consecutively without HETATM and 1-atom CA2 classifies as Ion', async () => {
+    const riboAtoms = ['P', "O3'", "C4'", "C3'", "O2'", "C1'", 'N9'];
+    const riboElems = ['P', 'O', 'C', 'C', 'O', 'C', 'N'];
+    const deoxyAtoms = ['P', "O3'", "C4'", "C3'", "C1'", 'N9'];
+    const deoxyElems = ['P', 'O', 'C', 'C', 'C', 'N'];
+
+    const cofResidues = [
+        { chain: 'A', seq: 1, comp: 'ALA', atoms: ['N', 'CA', 'C', 'O'], elements: ['N', 'C', 'C', 'O'] },
+        { chain: 'A', seq: 501, comp: 'PCP', atoms: riboAtoms, elements: riboElems },
+        { chain: 'A', seq: 502, comp: 'PCP', atoms: riboAtoms, elements: riboElems },
+        { chain: 'A', seq: 510, comp: 'IMP', atoms: riboAtoms, elements: riboElems },
+        { chain: 'A', seq: 511, comp: 'IMP', atoms: riboAtoms, elements: riboElems },
+        { chain: 'A', seq: 520, comp: 'DTP', atoms: deoxyAtoms, elements: deoxyElems },
+        { chain: 'A', seq: 521, comp: 'DTP', atoms: deoxyAtoms, elements: deoxyElems },
+        { chain: 'A', seq: 530, comp: 'GCP', atoms: riboAtoms, elements: riboElems },
+        { chain: 'A', seq: 531, comp: 'GCP', atoms: riboAtoms, elements: riboElems },
+        { chain: 'A', seq: 540, comp: 'AGS', atoms: riboAtoms, elements: riboElems },
+        { chain: 'A', seq: 541, comp: 'AGS', atoms: riboAtoms, elements: riboElems },
+        { chain: 'A', seq: 550, comp: 'IDP', atoms: riboAtoms, elements: riboElems },
+        { chain: 'A', seq: 551, comp: 'IDP', atoms: riboAtoms, elements: riboElems },
+        { chain: 'A', seq: 560, comp: 'GSP', atoms: riboAtoms, elements: riboElems },
+        { chain: 'A', seq: 561, comp: 'UPG', atoms: riboAtoms, elements: riboElems },
+        { chain: 'A', seq: 562, comp: 'MTA', atoms: riboAtoms, elements: riboElems },
+        { chain: 'A', seq: 563, comp: 'ADN', atoms: riboAtoms, elements: riboElems },
+        { chain: 'A', seq: 564, comp: 'G2P', atoms: riboAtoms, elements: riboElems },
+    ];
+    const cofBytes = packResidueList(cofResidues);
+    assert.equal(decodeAmtpHeader(cofBytes).strings.record_types, undefined, 'hasHetatm must be false');
+    const cofModel = (await trajectoryFromColumnarTopology(cofBytes, syncCtx)).representative;
+    assert.equal(entityTypeForResidue(cofModel, 0).type, 'polymer');
+    for (let r = 1; r < cofResidues.length; r++) {
+        const info = entityTypeForResidue(cofModel, r);
+        assert.equal(info.type, 'non-polymer', `${cofResidues[r].comp} ${cofResidues[r].seq} must demote to non-polymer`);
+        assert.equal(info.molType, MoleculeType.Other, `${cofResidues[r].comp} ${cofResidues[r].seq} must be MoleculeType.Other`);
+    }
+
+    // 1-atom CA2 is Ion while multi-atom CA2 ligand stays Other.
+    const ca2IonModel = (await trajectoryFromColumnarTopology(
+        packResidueList([{ chain: 'I', seq: 1, comp: 'CA2', atoms: ['CA'], elements: ['CA'] }]),
+        syncCtx,
+    )).representative;
+    const ca2Ion = entityTypeForResidue(ca2IonModel, 0);
+    assert.equal(ca2Ion.type, 'non-polymer');
+    assert.equal(ca2Ion.subtype, 'ion');
+    assert.equal(ca2Ion.molType, MoleculeType.Ion);
+
+    const ca2MixedModel = (await trajectoryFromColumnarTopology(
+        packResidueList([
+            { chain: 'I', seq: 1, comp: 'CA2', atoms: ['CA'], elements: ['CA'] },
+            { chain: 'L', seq: 2, comp: 'CA2', atoms: ['C1', 'C2', 'O1'], elements: ['C', 'C', 'O'] },
+        ]),
+        syncCtx,
+    )).representative;
+    assert.equal(entityTypeForResidue(ca2MixedModel, 0).molType, MoleculeType.Ion);
+    assert.equal(entityTypeForResidue(ca2MixedModel, 1).molType, MoleculeType.Other);
+});
+
+test('protein cap heuristics enforce directional adjacency, NMA scoping, and free FMT formate exclusion', async () => {
+    const protAtoms = ['N', 'CA', 'C', 'O'];
+    const protElems = ['N', 'C', 'C', 'O'];
+    const aceAtoms = ['CH3', 'C', 'O'];
+    const aceElems = ['C', 'C', 'O'];
+    const nmeAtoms = ['N', 'CH3'];
+    const nmeElems = ['N', 'C'];
+
+    // 1. Reverse-order ACE 2 before ALA 1 and NME 9 after ALA 10 (chainless) must NOT create orphan polymer chains.
+    const revModel = (await trajectoryFromColumnarTopology(
+        packResidueList([
+            { seq: 2, comp: 'ACE', atoms: aceAtoms, elements: aceElems },
+            { seq: 1, comp: 'ALA', atoms: protAtoms, elements: protElems },
+            { seq: 2, comp: 'GLY', atoms: protAtoms, elements: protElems },
+            { seq: 10, comp: 'VAL', atoms: protAtoms, elements: protElems },
+            { seq: 9, comp: 'NME', atoms: nmeAtoms, elements: nmeElems },
+        ]),
+        syncCtx,
+    )).representative;
+    assert.equal(entityTypeForResidue(revModel, 0).type, 'non-polymer', 'reverse-order ACE 2 must stay non-polymer');
+    assert.equal(entityTypeForResidue(revModel, 1).type, 'polymer');
+    assert.equal(entityTypeForResidue(revModel, 2).type, 'polymer');
+    assert.equal(entityTypeForResidue(revModel, 3).type, 'polymer');
+    assert.equal(entityTypeForResidue(revModel, 4).type, 'non-polymer', 'reverse-order NME 9 must stay non-polymer');
+    const revPolyChains = Array.from({ length: revModel.atomicHierarchy.chains._rowCount }, (_, c) => {
+        const eIdx = revModel.entities.getEntityIndex(revModel.atomicHierarchy.chains.label_entity_id.value(c));
+        return revModel.entities.data.type.value(eIdx) === 'polymer' ? 1 : 0;
+    }).reduce((a, b) => a + b, 0);
+    assert.equal(revPolyChains, 1, 'no orphan 1-residue polymer chains from reverse-order caps');
+
+    // 2. Scoped NMA promotion: C-cap NMA stays in polymer while free NMA stays non-polymer/Other (NOT Protein).
+    const nmaModel = (await trajectoryFromColumnarTopology(
+        packResidueList([
+            { chain: 'A', seq: 1, comp: 'ALA', atoms: protAtoms, elements: protElems },
+            { chain: 'A', seq: 2, comp: 'NMA', atoms: nmeAtoms, elements: nmeElems },
+            { chain: 'B', seq: 200, comp: 'NMA', atoms: nmeAtoms, elements: nmeElems },
+        ]),
+        syncCtx,
+    )).representative;
+    assert.equal(entityTypeForResidue(nmaModel, 0).type, 'polymer');
+    assert.equal(entityTypeForResidue(nmaModel, 1).type, 'polymer', 'C-cap NMA 2 stays in polymer entity');
+    const freeNma = entityTypeForResidue(nmaModel, 2);
+    assert.equal(freeNma.type, 'non-polymer', 'free NMA stays non-polymer');
+    assert.equal(freeNma.molType, MoleculeType.Other, 'free NMA must not globally become MoleculeType.Protein');
+
+    // 3. Free 2-oxygen FMT before ALA 1 stays non-polymer; unbonded HETATM 1-O FMT stays non-polymer;
+    //    covalently bonded HETATM 1-O FMT and non-HETATM 1-O FMT promote as N-caps; normal ACE/NME/CT3 still promote.
+    const fmtFreeModel = (await trajectoryFromColumnarTopology(
+        packResidueList([
+            { chain: 'A', seq: 0, comp: 'FMT', atoms: ['C', 'O1', 'O2'], elements: ['C', 'O', 'O'] },
+            { chain: 'A', seq: 1, comp: 'ALA', atoms: protAtoms, elements: protElems },
+            { chain: 'B', seq: 0, comp: 'FMT', recordType: 'HETATM', atoms: ['C', 'O'], elements: ['C', 'O'] },
+            { chain: 'B', seq: 1, comp: 'ALA', recordType: 'ATOM', atoms: protAtoms, elements: protElems },
+            { chain: 'C', seq: 0, comp: 'FMT', recordType: 'ATOM', atoms: ['C', 'O', 'H'], elements: ['C', 'O', 'H'] },
+            { chain: 'C', seq: 1, comp: 'MET', recordType: 'ATOM', atoms: protAtoms, elements: protElems },
+            { chain: 'D', seq: 99999, comp: 'ACE', recordType: 'ATOM', atoms: aceAtoms, elements: aceElems },
+            { chain: 'D', seq: 0, comp: 'ALA', recordType: 'ATOM', atoms: protAtoms, elements: protElems },
+            { chain: 'D', seq: 1, comp: 'NME', recordType: 'ATOM', atoms: nmeAtoms, elements: nmeElems },
+        ]),
+        syncCtx,
+    )).representative;
+    const entityByChainSeqComp = (model, chain, seq, comp) => {
+        const { residueAtomSegments, chainAtomSegments, atoms, residues, chains } = model.atomicHierarchy;
+        for (let r = 0; r < residues._rowCount; r++) {
+            const atomIdx = residueAtomSegments.offsets[r];
+            const cIdx = chainAtomSegments.index[atomIdx];
+            if (
+                chains.auth_asym_id.value(cIdx) === chain
+                && residues.auth_seq_id.value(r) === seq
+                && atoms.label_comp_id.value(atomIdx) === comp
+            ) {
+                return entityTypeForResidue(model, r);
+            }
+        }
+        throw new Error(`Residue ${chain}:${comp}:${seq} not found`);
+    };
+    assert.equal(entityByChainSeqComp(fmtFreeModel, 'A', 0, 'FMT').type, 'non-polymer', '2-oxygen FMT before ALA 1 must stay non-polymer');
+    assert.equal(entityByChainSeqComp(fmtFreeModel, 'A', 1, 'ALA').type, 'polymer');
+    assert.equal(entityByChainSeqComp(fmtFreeModel, 'B', 0, 'FMT').type, 'non-polymer', 'unbonded HETATM FMT must stay non-polymer');
+    assert.equal(entityByChainSeqComp(fmtFreeModel, 'B', 1, 'ALA').type, 'polymer');
+    assert.equal(entityByChainSeqComp(fmtFreeModel, 'C', 0, 'FMT').type, 'polymer', 'ATOM 1-oxygen N-formyl FMT promotes to polymer');
+    assert.equal(entityByChainSeqComp(fmtFreeModel, 'C', 1, 'MET').type, 'polymer');
+    assert.equal(entityByChainSeqComp(fmtFreeModel, 'D', 99999, 'ACE').type, 'polymer', 'GROMACS 99999->0 wrapped ACE promotes to polymer');
+    assert.equal(entityByChainSeqComp(fmtFreeModel, 'D', 0, 'ALA').type, 'polymer');
+    assert.equal(entityByChainSeqComp(fmtFreeModel, 'D', 1, 'NME').type, 'polymer', 'NME C-cap promotes to polymer');
+
+    // Covalently bonded HETATM 1-oxygen FMT (atom 0 C bonded to atom 2 ALA.N) promotes to polymer.
+    const fmtBondedModel = (await trajectoryFromColumnarTopology(
+        packResidueList(
+            [
+                { chain: 'A', seq: 0, comp: 'FMT', recordType: 'HETATM', atoms: ['C', 'O'], elements: ['C', 'O'] },
+                { chain: 'A', seq: 1, comp: 'ALA', recordType: 'ATOM', atoms: protAtoms, elements: protElems },
+            ],
+            { bondAtomA: new Uint32Array([0]), bondAtomB: new Uint32Array([2]) },
+        ),
+        syncCtx,
+    )).representative;
+    assert.equal(entityByChainSeqComp(fmtBondedModel, 'A', 0, 'FMT').type, 'polymer', 'covalently bonded HETATM 1-O FMT promotes to polymer');
+    assert.equal(entityByChainSeqComp(fmtBondedModel, 'A', 1, 'ALA').type, 'polymer');
+});
+

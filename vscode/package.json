@@ -2,7 +2,7 @@
   "name": "anymol",
   "displayName": "Anymol",
   "description": "Interactive 3D molecular structures and trajectories, powered by Mol*",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "publisher": "AliZaeim",
   "license": "MIT",

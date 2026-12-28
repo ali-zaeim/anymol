@@ -601,18 +601,16 @@ async function checkVscodeWebview() {
     const { mountWebviewApp } = await import('../vscode/dist/webview.js');
     const links = [
         Object.assign(document.createElement('link'), {
-            rel: 'stylesheet', href: '../vscode/dist/molstar.css',
+            id: 'anymol-theme-light', rel: 'stylesheet', href: '../vscode/dist/molstar-light.css',
+        }),
+        Object.assign(document.createElement('link'), {
+            id: 'anymol-theme-dark', rel: 'stylesheet', href: '../vscode/dist/molstar-dark.css', disabled: true,
         }),
         Object.assign(document.createElement('link'), {
             rel: 'stylesheet', href: '../vscode/dist/webview.css',
         }),
     ];
-    const linksLoaded = Promise.all(links.map(link => new Promise((resolve, reject) => {
-        link.onload = resolve;
-        link.onerror = () => reject(new Error(`Failed to load stylesheet: ${link.href}`));
-    })));
     document.head.append(...links);
-    await linksLoaded;
 
     const root = document.createElement('div');
     root.style.cssText = 'width: 720px; height: 420px; position: relative;';
@@ -639,6 +637,8 @@ async function checkVscodeWebview() {
         }
     });
     try {
+        assert(links[0].disabled === true && links[1].disabled === false, 'dark stylesheet activation');
+
         await app.receive({
             type: 'state',
             revision: 1,
@@ -684,12 +684,6 @@ async function checkVscodeWebview() {
             config: { showPanels: false, controls: true, background: 'theme' },
         });
         await until(() => app.viewer.player.displayedFrame === 0, 'VS Code webview streamed trajectory frame 0');
-        const pluginEl = root.querySelector('.msp-plugin');
-        assert(pluginEl, 'Mol* plugin element mounted in VS Code webview');
-        assert(
-            getComputedStyle(pluginEl).backgroundColor === 'rgb(17, 19, 24)',
-            `dark Mol* CSS background expected rgb(17, 19, 24), got ${getComputedStyle(pluginEl).backgroundColor}`,
-        );
         assert(molstarPlugin(root).canvas3d.props.renderer.backgroundColor === 0x1e1e1e, 'dark theme background applied');
         assert(root.querySelector('.anymol-vscode-overlay').hidden, 'prompt hidden once paired');
         const controls = root.querySelector('.anymol-controls');
@@ -706,22 +700,11 @@ async function checkVscodeWebview() {
         document.documentElement.style.setProperty('--vscode-editor-background', '#f5f6f8');
         await until(
             () => molstarPlugin(root).canvas3d.props.renderer.backgroundColor === 0xf5f6f8
-                && getComputedStyle(pluginEl).backgroundColor === 'rgb(238, 236, 231)',
-            'live VS Code light theme CSS and WebGL switch',
+                && !links[0].disabled
+                && links[1].disabled,
+            'live VS Code theme switch',
         );
         assert(app.viewer.player.displayedFrame === 2, 'theme switch preserves streamed trajectory frame');
-
-        document.body.classList.remove('vscode-light');
-        document.body.classList.add('vscode-high-contrast');
-        assert(
-            getComputedStyle(pluginEl).backgroundColor === 'rgb(17, 19, 24)',
-            'high-contrast dark uses dark Mol* CSS theme',
-        );
-        document.body.classList.add('vscode-high-contrast-light');
-        assert(
-            getComputedStyle(pluginEl).backgroundColor === 'rgb(238, 236, 231)',
-            'high-contrast light overrides dark Mol* CSS theme',
-        );
 
         await app.receive({
             type: 'state',
@@ -748,12 +731,7 @@ async function checkVscodeWebview() {
         );
     } finally {
         await app.dispose();
-        document.body.classList.remove(
-            'vscode-dark',
-            'vscode-light',
-            'vscode-high-contrast',
-            'vscode-high-contrast-light',
-        );
+        document.body.classList.remove('vscode-dark', 'vscode-light');
         document.documentElement.style.removeProperty('--vscode-editor-background');
         URL.revokeObjectURL(amtpUrl);
         links.forEach(link => link.remove());

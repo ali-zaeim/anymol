@@ -1,19 +1,11 @@
-import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
+import { copyFile, mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
-import {
-    deduplicateMolstarThemeCss,
-    glslMinifyPlugin,
-    lightweightMarkdownPlugin,
-} from '../js/tools/esbuild-plugins.mjs';
+import { lightweightMarkdownPlugin } from '../js/tools/esbuild-plugins.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '..');
-const require = createRequire(import.meta.url);
-const molstarLightCssPath = require.resolve('molstar/build/viewer/theme/light.css');
-const molstarDarkCssPath = require.resolve('molstar/build/viewer/theme/dark.css');
 const args = process.argv.slice(2);
 let watch = false;
 let stageLicenses = false;
@@ -69,6 +61,8 @@ const webviewOptions = {
     entryPoints: [
         resolve(here, 'src/webview.ts'),
         resolve(here, 'src/webview.css'),
+        resolve(here, 'src/molstar-light.css'),
+        resolve(here, 'src/molstar-dark.css'),
     ],
     outdir,
     bundle: true,
@@ -79,28 +73,16 @@ const webviewOptions = {
     target: 'es2022',
     logLevel: 'info',
     plugins: [
-        glslMinifyPlugin(),
         lightweightMarkdownPlugin(),
     ],
 };
 
-async function buildMolstarThemeCss() {
-    const [lightCss, darkCss] = await Promise.all([
-        readFile(molstarLightCssPath, 'utf8'),
-        readFile(molstarDarkCssPath, 'utf8'),
-    ]);
-    const combinedCss = await deduplicateMolstarThemeCss(lightCss, darkCss, { minify: !watch });
-    await Promise.all([
-        writeFile(resolve(outdir, 'molstar.css'), combinedCss),
-        rm(resolve(outdir, 'molstar-light.css'), { force: true }),
-        rm(resolve(outdir, 'molstar-dark.css'), { force: true }),
-        rm(resolve(outdir, 'molstar-light.css.map'), { force: true }),
-        rm(resolve(outdir, 'molstar-dark.css.map'), { force: true }),
-    ]);
-}
-
 await mkdir(outdir, { recursive: true });
-await writeFile(resolve(outdir, 'package.json'), '{"type":"commonjs"}\n');
+await Promise.all([
+    writeFile(resolve(outdir, 'package.json'), '{"type":"commonjs"}\n'),
+    rm(resolve(outdir, 'molstar.css'), { force: true }),
+    rm(resolve(outdir, 'molstar.css.map'), { force: true }),
+]);
 
 if (stageLicenses) {
     await mkdir(resolve(here, 'licenses'), { recursive: true });
@@ -115,13 +97,11 @@ if (watch) {
     const [hostCtx, webviewCtx] = await Promise.all([
         esbuild.context(hostOptions),
         esbuild.context(webviewOptions),
-        buildMolstarThemeCss(),
     ]);
     await Promise.all([hostCtx.watch(), webviewCtx.watch()]);
 } else {
     await Promise.all([
         esbuild.build(hostOptions),
         esbuild.build(webviewOptions),
-        buildMolstarThemeCss(),
     ]);
 }

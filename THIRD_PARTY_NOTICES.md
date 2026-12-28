@@ -17,18 +17,18 @@ node js/tools/third-party-notices.mjs
 
 ## Bundled npm packages
 
-- `immutable@5.1.9` (MIT)
-- `molstar@5.13.1` (MIT)
+- `immutable@5.2.1` (MIT)
+- `molstar@5.14.0` (MIT)
 - `mutative@1.3.0` (MIT)
 - `react@19.1.0` (MIT)
 - `react-dom@19.1.0` (MIT)
 - `rxjs@7.8.2` (Apache-2.0)
 - `scheduler@0.26.0` (MIT)
-- `tslib@2.8.1` (0BSD)
+- `tslib@2.9.1` (0BSD)
 
 ---
 
-## immutable 5.1.9
+## immutable 5.2.1
 
 - License: MIT
 - Author: Lee Byron
@@ -60,7 +60,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## molstar 5.13.1
+## molstar 5.14.0
 
 - License: MIT
 - Author: Mol* Contributors
@@ -429,7 +429,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## tslib 2.8.1
+## tslib 2.9.1
 
 - License: 0BSD
 - Author: Microsoft Corp.

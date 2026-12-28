@@ -117,11 +117,18 @@ function readToolOptions(signal?: AbortSignal): TprLoadOptions {
     return { pythonPath, vscodePythonPath, gmxPath, workspaceDirs, trusted, signal };
 }
 
+function isDarkColorTheme(theme: vscode.ColorTheme): boolean {
+    return theme.kind === vscode.ColorThemeKind.Dark
+        || theme.kind === vscode.ColorThemeKind.HighContrast;
+}
+
 function buildWebviewHtml(webview: vscode.Webview, extensionUri: vscode.Uri, title: string): string {
     const distUri = vscode.Uri.joinPath(extensionUri, 'dist');
     const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'webview.js'));
     const appCssUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'webview.css'));
-    const molstarCssUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'molstar.css'));
+    const lightCssUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'molstar-light.css'));
+    const darkCssUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'molstar-dark.css'));
+    const dark = isDarkColorTheme(vscode.window.activeColorTheme);
     const nonce = createNonce();
     const csp = [
         "default-src 'none'",
@@ -140,7 +147,8 @@ function buildWebviewHtml(webview: vscode.Webview, extensionUri: vscode.Uri, tit
     <meta http-equiv="Content-Security-Policy" content="${csp}">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>${escapeHtml(title)}</title>
-    <link rel="stylesheet" href="${molstarCssUri}">
+    <link id="anymol-theme-light" rel="stylesheet" href="${lightCssUri}"${dark ? ' disabled' : ''}>
+    <link id="anymol-theme-dark" rel="stylesheet" href="${darkCssUri}"${dark ? '' : ' disabled'}>
     <link rel="stylesheet" href="${appCssUri}">
 </head>
 <body>

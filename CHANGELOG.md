@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-28
+
+Performance, out-of-core streaming, and topology accuracy release for Python and VS Code.
+
+### Added
+
+- **Out-of-core local trajectory streaming**: `MolView(topology, trajectory=...)` now streams `.xtc` (including GROMACS 2023+ 64-bit headers, forwarding compressed frames directly to the browser decoder), `.dcd`, `.trr`, `.nc`/`.nctraj`, and `.lammpstrj` frame-by-frame with zero extra Python dependencies, per-frame periodic unit cells, immediate `frame_count` / `LinkedView` sync, and `preload=True` to opt into upfront in-browser loading.
+- **Multi-widget bundle deduplication**: Jupyter `MolView` instances share one Mol* JS/CSS bundle over an on-demand binary comm shim, avoiding repeated ~3.8 MB transfers and V8 module leaks (set `ANYMOL_INLINE_ESM=1` for offline `nbconvert` HTML export; marimo inlines automatically).
+
+### Changed
+
+- **Faster playback, packing, and rendering**: Eliminated loopback HTTP delayed-ACK stalls (`TCP_NODELAY` + coalesced `sendmsg`), accelerated MDAnalysis/MDTraj topology packing, selection evaluation, color overpainting, and trajectory loading, sped up VS Code XTC/DCD/LAMMPS streaming, `.top`/`.tpr` loading, and rapid-scrub cancellation, upgraded bundled Mol* to `5.14.0`, and slimmed `molstar.js` / `webview.js` by ~317 KB raw (~97 KB gzip).
+
+### Fixed
+
+- **Topology & chemistry fidelity**: Fixed false cyclic polymers and erased loop gaps on AMTP trajectories, `StructConn.isExhaustive` wiping out ligand/glycan/3D-SNFG bonds, missing metal/water coordination bonds and standard-residue bond orders, polymer/cofactor/cap/water/ion/microheterogeneity edge cases, element inference across MDAnalysis/MDTraj/`.top`/`.tpr` (virtual sites, HMR, Martini, force-field ions, SYBYL vs. AMBER/GAFF), and MDTraj missing-loop / 5'-P `OP3–P` / `load_pdbx` covalent bond defects.
+- **Playback, symmetry, and UI**: Fixed per-frame `ModelSymmetry` unit cells and `Model.getCenter` updates, preserved representations across `BIOMT` `Assembly ↔ Model` switches, synced `convert_units`/`units`/`scale_factors` on isolated MDAnalysis readers, and fixed live `show_panels` toggling and HTTP/TRR/`.top` edge cases.
+
 ## [0.1.0] - 2026-12-09
 
 Initial public release of **Anymol** for marimo, Jupyter, and VS Code.

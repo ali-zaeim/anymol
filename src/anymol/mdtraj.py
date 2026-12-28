@@ -96,7 +96,24 @@ _NUCLEIC_RESNAMES = frozenset(
         "DTHY",
     }
 )
+_NUCLEIC_O3_NAMES = frozenset({"O3'", "O3*"})
 _CA_ION_RESNAMES = frozenset({"CA", "CA2", "CA2+", "CAL"})
+_FF_ION_RESNAME_ELEMENTS: dict[str, str] = {
+    "POT": "K",
+    "K+": "K",
+    "SOD": "NA",
+    "NA+": "NA",
+    "CLA": "CL",
+    "CL-": "CL",
+    "CAL": "CA",
+    "CA2": "CA",
+    "CA2+": "CA",
+    "CES": "CS",
+    "LIT": "LI",
+    "RUB": "RB",
+    "MG2+": "MG",
+    "ZN2+": "ZN",
+}
 
 # Exact 27 residue names in MDTraj's residues.xml that declare <Bond from="-C" to="N"/>.
 _MDTRAJ_STD_PEPTIDE_NEXT = frozenset(
@@ -156,6 +173,29 @@ _WATER_RESNAMES = frozenset(
         "OPC",
         "OPC3",
         "SWM4",
+    }
+)
+_NON_COVALENT_RESNAMES = frozenset(
+    {
+        "SO4",
+        "PO4",
+        "EOH",
+        "EDO",
+        "GOL",
+        "DMS",
+        "PEG",
+        "MPD",
+        "ACT",
+        "FMT",
+        "POPC",
+        "POPE",
+        "DPPC",
+        "DOPC",
+        "DMPC",
+        "POPI",
+        "POPS",
+        "CHL1",
+        "CHOL",
     }
 )
 _STD_POLYMER_RESNAMES = frozenset(
@@ -278,6 +318,22 @@ _METALS = frozenset(
     }
 )
 _NON_HEAVY_COVALENT_ELEMENTS = _METALS | frozenset({"", "H", "D", "X"})
+_COVALENT_RADII_NM: dict[str, float] = {
+    "C": 0.076,
+    "N": 0.071,
+    "O": 0.066,
+    "S": 0.105,
+    "P": 0.107,
+    "SE": 0.120,
+    "F": 0.057,
+    "CL": 0.102,
+    "BR": 0.120,
+    "I": 0.139,
+    "B": 0.084,
+    "SI": 0.111,
+}
+_DEFAULT_COVALENT_RADIUS_NM = 0.076
+_COVALENT_TOL_NM = 0.020
 
 _MIC_SHIFTS = np.array(
     [[i, j, k] for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)],
@@ -291,9 +347,7 @@ _DISULFIDE_MAX_DIST_NM = 0.25
 _DISULFIDE_MAX_DIST2_NM = _DISULFIDE_MAX_DIST_NM * _DISULFIDE_MAX_DIST_NM
 _ADJ_COVALENT_MAX_DIST_NM = 0.185
 _ADJ_COVALENT_MAX_DIST2_NM = _ADJ_COVALENT_MAX_DIST_NM * _ADJ_COVALENT_MAX_DIST_NM
-_ISO_COVALENT_MAX_DIST_NM = 0.188
-_ISO_COVALENT_MAX_DIST2_NM = _ISO_COVALENT_MAX_DIST_NM * _ISO_COVALENT_MAX_DIST_NM
-_ISO_BBOX_PAD_NM = 0.20
+_ISO_BBOX_PAD_NM = 0.30
 
 _AG_INDEX = operator.attrgetter("index")
 _AG_NAME = operator.attrgetter("name")
@@ -695,7 +749,7 @@ def _has_missing_covalent_bonds(
     if isinstance(comp_col, PreEncodedStringColumn) and comp_col.encoded is not None:
         comp_codes = _encoded_codes_array(comp_col.encoded, atom_count)
 
-    # 1. Missing CYS.SG-CYS.SG disulfide (no HG, 0.01 < d < 0.25 nm, unbonded).
+    # 1. Missing CYS.SG-CYS.SG disulfide (no HG/HG1, 0.01 < d < 0.25 nm, unbonded).
     has_cys = bool(comp_table_for_check) and any(
         c.strip().upper() == "CYS" for c in comp_table_for_check
     )
@@ -725,7 +779,7 @@ def _has_missing_covalent_bonds(
                 aname = atom_names[ai].strip().upper()
                 if aname == "SG":
                     sg_by_res.setdefault(int(dense_res[ai]), []).append(ai)
-                elif aname == "HG":
+                elif aname in ("HG", "HG1"):
                     hg_res.add(int(dense_res[ai]))
             sg_atoms_list: list[int] = []
             sg_res_list: list[int] = []
@@ -766,7 +820,7 @@ def _has_missing_covalent_bonds(
                             if not _key_in_sorted(key, inter_keys_sorted):
                                 return True
 
-    # Vectorized shown residue water / standard-polymer flags.
+    # Vectorized shown residue water / standard-polymer / non-covalent flags.
     has_nucleic_comp = bool(comp_table_for_check) and any(
         c.strip().upper() in _NUCLEIC_RESNAMES for c in comp_table_for_check
     )
@@ -779,12 +833,18 @@ def _has_missing_covalent_bonds(
             [s.strip().upper() in _STD_POLYMER_RESNAMES for s in comp_col.table],
             dtype=bool,
         )
+        noncov_lut = np.array(
+            [s.strip().upper() in _NON_COVALENT_RESNAMES for s in comp_col.table],
+            dtype=bool,
+        )
         if comp_codes is None:
             atom_is_water = np.full(atom_count, bool(water_lut[0]), dtype=bool)
             atom_is_std = np.full(atom_count, bool(std_lut[0]), dtype=bool)
+            atom_is_noncov = np.full(atom_count, bool(noncov_lut[0]), dtype=bool)
         else:
             atom_is_water = water_lut[comp_codes]
             atom_is_std = std_lut[comp_codes]
+            atom_is_noncov = noncov_lut[comp_codes]
         if has_nucleic_comp:
             nuc_lut = np.array(
                 [s.strip().upper() in _NUCLEIC_RESNAMES for s in comp_col.table],
@@ -808,6 +868,11 @@ def _has_missing_covalent_bonds(
             dtype=bool,
             count=atom_count,
         )
+        atom_is_noncov = np.fromiter(
+            (s.strip().upper() in _NON_COVALENT_RESNAMES for s in comp_col),
+            dtype=bool,
+            count=atom_count,
+        )
         if has_nucleic_comp:
             atom_is_nuc = np.fromiter(
                 (s.strip().upper() in _NUCLEIC_RESNAMES for s in comp_col),
@@ -821,13 +886,25 @@ def _has_missing_covalent_bonds(
     res_is_water[dense_res] = atom_is_water
     res_is_std = np.zeros(n_dense, dtype=bool)
     res_is_std[dense_res] = atom_is_std
+    res_is_noncov = np.zeros(n_dense, dtype=bool)
+    res_is_noncov[dense_res] = atom_is_noncov
 
     has_inter = np.zeros(n_dense, dtype=bool)
     has_inter[inter_a] = True
     has_inter[inter_b] = True
-    is_iso_res = (counts >= 2) & ~has_inter & ~res_is_water & ~res_is_std
+    is_iso_res = (
+        (counts >= 2) & ~has_inter & ~res_is_water & ~res_is_std & ~res_is_noncov
+    )
 
+    elem_codes_arr: Optional[np.ndarray] = None
     atom_is_heavy: Optional[np.ndarray] = None
+    atom_is_on: Optional[tuple[np.ndarray, np.ndarray]] = None
+
+    def _get_elem_codes() -> Optional[np.ndarray]:
+        nonlocal elem_codes_arr
+        if elem_codes_arr is None and elements_col.encoded is not None:
+            elem_codes_arr = _encoded_codes_array(elements_col.encoded, atom_count)
+        return elem_codes_arr
 
     def _get_atom_is_heavy() -> np.ndarray:
         nonlocal atom_is_heavy
@@ -836,13 +913,28 @@ def _has_missing_covalent_bonds(
                 [s not in _NON_HEAVY_COVALENT_ELEMENTS for s in elements_col.table],
                 dtype=bool,
             )
-            if elements_col.encoded is None:
-                atom_is_heavy = np.full(atom_count, bool(heavy_lut[0]), dtype=bool)
-            else:
-                atom_is_heavy = heavy_lut[
-                    _encoded_codes_array(elements_col.encoded, atom_count)
-                ]
+            ec = _get_elem_codes()
+            atom_is_heavy = (
+                np.full(atom_count, bool(heavy_lut[0]), dtype=bool)
+                if ec is None
+                else heavy_lut[ec]
+            )
         return atom_is_heavy
+
+    def _get_atom_is_on() -> tuple[np.ndarray, np.ndarray]:
+        nonlocal atom_is_on
+        if atom_is_on is None:
+            o_lut = np.array([s == "O" for s in elements_col.table], dtype=bool)
+            n_lut = np.array([s == "N" for s in elements_col.table], dtype=bool)
+            ec = _get_elem_codes()
+            if ec is None:
+                atom_is_on = (
+                    np.full(atom_count, bool(o_lut[0]), dtype=bool),
+                    np.full(atom_count, bool(n_lut[0]), dtype=bool),
+                )
+            else:
+                atom_is_on = (o_lut[ec], n_lut[ec])
+        return atom_is_on
 
     res_lookup_ready = False
     res_is_sorted = False
@@ -879,14 +971,16 @@ def _has_missing_covalent_bonds(
 
         r_prev = shown_res[:-1]
         r_next = shown_res[1:]
+        is_polymer_side = has_inter | res_is_std
         adj_mask = (
             (chain_of_shown[:-1] == chain_of_shown[1:])
             & (counts[r_prev] >= 2)
             & (counts[r_next] >= 2)
             & ~res_is_water[r_prev]
             & ~res_is_water[r_next]
-            & ~is_iso_res[r_prev]
-            & ~is_iso_res[r_next]
+            & ~res_is_noncov[r_prev]
+            & ~res_is_noncov[r_next]
+            & (is_polymer_side[r_prev] | is_polymer_side[r_next])
         )
         adj_r1 = r_prev[adj_mask]
         adj_r2 = r_next[adj_mask]
@@ -900,13 +994,17 @@ def _has_missing_covalent_bonds(
 
         if len(adj_r1) > 0:
             heavy = _get_atom_is_heavy()
+            atom_is_o, atom_is_n = _get_atom_is_on()
             for ri1, ri2 in zip(adj_r1.tolist(), adj_r2.tolist()):
                 a1_idx = _res_atoms(ri1)
                 a1_idx = a1_idx[heavy[a1_idx]]
                 if len(a1_idx) == 0:
                     continue
                 p1 = shown_xyz[a1_idx].astype(np.float64)
-                p1 = p1[np.all(np.isfinite(p1), axis=1)]
+                f1 = np.all(np.isfinite(p1), axis=1)
+                if not bool(np.all(f1)):
+                    a1_idx = a1_idx[f1]
+                    p1 = p1[f1]
                 if len(p1) == 0:
                     continue
                 a2_idx = _res_atoms(ri2)
@@ -914,7 +1012,10 @@ def _has_missing_covalent_bonds(
                 if len(a2_idx) == 0:
                     continue
                 p2 = shown_xyz[a2_idx].astype(np.float64)
-                p2 = p2[np.all(np.isfinite(p2), axis=1)]
+                f2 = np.all(np.isfinite(p2), axis=1)
+                if not bool(np.all(f2)):
+                    a2_idx = a2_idx[f2]
+                    p2 = p2[f2]
                 if len(p2) == 0:
                     continue
                 if bool(
@@ -924,20 +1025,26 @@ def _has_missing_covalent_bonds(
                     )
                 ):
                     continue
+                o2 = atom_is_o[a2_idx]
+                n2 = atom_is_n[a2_idx]
                 for i0 in range(0, len(p1), 128):
                     qp = p1[i0 : i0 + 128]
                     d2 = np.sum((qp[:, None, :] - p2[None, :, :]) ** 2, axis=-1)
-                    if bool(
-                        np.any(
-                            (d2 > _MIN_COVALENT_DIST2_NM)
-                            & (d2 <= _ADJ_COVALENT_MAX_DIST2_NM)
+                    hit = (d2 > _MIN_COVALENT_DIST2_NM) & (
+                        d2 <= _ADJ_COVALENT_MAX_DIST2_NM
+                    )
+                    if bool(np.any(hit)):
+                        a1_chunk = a1_idx[i0 : i0 + 128]
+                        bad = (atom_is_o[a1_chunk, None] & o2[None, :]) | (
+                            atom_is_n[a1_chunk, None] & n2[None, :]
                         )
-                    ):
-                        return True
+                        if bool(np.any(hit & ~bad)):
+                            return True
 
         cyclic_cand_mask = (
             (counts[shown_res] >= 2)
             & ~res_is_water[shown_res]
+            & ~res_is_noncov[shown_res]
             & (has_inter[shown_res] | res_is_std[shown_res])
         )
         if res_is_nucleic is not None:
@@ -1006,7 +1113,7 @@ def _has_missing_covalent_bonds(
     # 3. Isolated non-standard multi-atom residue covalently touching another residue.
     if bool(np.any(is_iso_res)):
         heavy = _get_atom_is_heavy()
-        target_idx = np.flatnonzero((~atom_is_water) & heavy)
+        target_idx = np.flatnonzero((~atom_is_water) & (~atom_is_noncov) & heavy)
         if len(target_idx) > 0:
             target_xyz = shown_xyz[target_idx]
             target_finite = np.all(np.isfinite(target_xyz), axis=1)
@@ -1019,8 +1126,25 @@ def _has_missing_covalent_bonds(
                     np.all(target_res[1:] >= target_res[:-1])
                 ):
                     g_ord = np.argsort(target_res, kind="mergesort")
+                    target_idx = target_idx[g_ord]
                     target_res = target_res[g_ord]
                     target_xyz = target_xyz[g_ord]
+                cov_r_lut = np.array(
+                    [
+                        _COVALENT_RADII_NM.get(s, _DEFAULT_COVALENT_RADIUS_NM)
+                        for s in elements_col.table
+                    ],
+                    dtype=np.float64,
+                )
+                ec = _get_elem_codes()
+                target_cov_r = (
+                    np.full(len(target_idx), float(cov_r_lut[0]), dtype=np.float64)
+                    if ec is None
+                    else cov_r_lut[ec[target_idx]]
+                )
+                atom_is_o, atom_is_n = _get_atom_is_on()
+                target_is_o = atom_is_o[target_idx]
+                target_is_n = atom_is_n[target_idx]
 
                 res_change = np.empty(len(target_res), dtype=bool)
                 res_change[0] = True
@@ -1097,8 +1221,16 @@ def _has_missing_covalent_bonds(
                             q_i = b0 + qr
                             qi = int(iso_pos[q_i])
                             ti = lo + tr
-                            q_pts = target_xyz[sr_starts[qi] : sr_ends[qi]]
-                            t_pts = target_xyz[sr_starts[ti] : sr_ends[ti]]
+                            q_sl = slice(sr_starts[qi], sr_ends[qi])
+                            t_sl = slice(sr_starts[ti], sr_ends[ti])
+                            q_pts = target_xyz[q_sl]
+                            q_r = target_cov_r[q_sl]
+                            q_o = target_is_o[q_sl]
+                            q_n = target_is_n[q_sl]
+                            t_pts = target_xyz[t_sl]
+                            t_r = target_cov_r[t_sl]
+                            t_o = target_is_o[t_sl]
+                            t_n = target_is_n[t_sl]
                             if len(t_pts) > 32:
                                 t_mask = (
                                     (t_pts[:, 0] >= q_min[q_i, 0])
@@ -1111,6 +1243,9 @@ def _has_missing_covalent_bonds(
                                 if not bool(np.any(t_mask)):
                                     continue
                                 t_pts = t_pts[t_mask]
+                                t_r = t_r[t_mask]
+                                t_o = t_o[t_mask]
+                                t_n = t_n[t_mask]
                             if len(q_pts) > 32:
                                 t_lo = sr_min[ti] - _ISO_BBOX_PAD_NM
                                 t_hi = sr_max[ti] + _ISO_BBOX_PAD_NM
@@ -1125,6 +1260,9 @@ def _has_missing_covalent_bonds(
                                 if not bool(np.any(q_mask)):
                                     continue
                                 q_pts = q_pts[q_mask]
+                                q_r = q_r[q_mask]
+                                q_o = q_o[q_mask]
+                                q_n = q_n[q_mask]
                             q64 = q_pts.astype(np.float64)
                             t64 = t_pts.astype(np.float64)
                             for i0 in range(0, len(q64), 128):
@@ -1132,15 +1270,68 @@ def _has_missing_covalent_bonds(
                                 d2 = np.sum(
                                     (qp[:, None, :] - t64[None, :, :]) ** 2, axis=-1
                                 )
-                                if bool(
-                                    np.any(
-                                        (d2 > _MIN_COVALENT_DIST2_NM)
-                                        & (d2 <= _ISO_COVALENT_MAX_DIST2_NM)
+                                max_r = (
+                                    q_r[i0 : i0 + 128, None]
+                                    + t_r[None, :]
+                                    + _COVALENT_TOL_NM
+                                )
+                                hit = (d2 > _MIN_COVALENT_DIST2_NM) & (
+                                    d2 <= max_r * max_r
+                                )
+                                if bool(np.any(hit)):
+                                    bad = (q_o[i0 : i0 + 128, None] & t_o[None, :]) | (
+                                        q_n[i0 : i0 + 128, None] & t_n[None, :]
                                     )
-                                ):
-                                    return True
+                                    if bool(np.any(hit & ~bad)):
+                                        return True
 
     return False
+
+
+def _fix_mdtraj_ion_elements(
+    atoms: list[Any],
+    elements_col: PreEncodedStringColumn,
+    comp_col: Any,
+    atom_count: int,
+) -> PreEncodedStringColumn:
+    """Override misguessed MDTraj elements on 1-atom force-field ion residues."""
+    if isinstance(comp_col, PreEncodedStringColumn):
+        ion_lut = np.array(
+            [s.strip().upper() in _FF_ION_RESNAME_ELEMENTS for s in comp_col.table],
+            dtype=bool,
+        )
+        if comp_col.encoded is None:
+            cand_idx: Any = range(atom_count) if bool(ion_lut[0]) else ()
+        else:
+            cand_idx = np.flatnonzero(
+                ion_lut[_encoded_codes_array(comp_col.encoded, atom_count)]
+            ).tolist()
+    else:
+        cand_idx = [
+            i
+            for i, s in enumerate(comp_col)
+            if s.strip().upper() in _FF_ION_RESNAME_ELEMENTS
+        ]
+
+    overrides: list[tuple[int, str]] = []
+    for ai in cand_idx:
+        res = atoms[ai].residue
+        if res.n_atoms == 1:
+            target = _FF_ION_RESNAME_ELEMENTS.get(res.name.strip().upper())
+            if target is not None:
+                overrides.append((ai, target))
+    if not overrides:
+        return elements_col
+
+    out_table = sorted(set(elements_col.table) | {sym for _, sym in overrides})
+    sym_idx = {s: i for i, s in enumerate(out_table)}
+    dt = _uint_code_dtype(len(out_table))
+    lut = np.array([sym_idx[s] for s in elements_col.table], dtype=_NP_DTYPES[dt])
+    codes = _encoded_codes_array(elements_col.encoded, atom_count)
+    out_codes = lut[codes]
+    for ai, sym in overrides:
+        out_codes[ai] = sym_idx[sym]
+    return _remap_present_codes(out_table, out_codes)
 
 
 def _pack_mdtraj_topology(
@@ -1418,6 +1609,13 @@ def _pack_mdtraj_topology(
         else:
             chain_col = None
 
+    if comp_table_for_check and any(
+        c.strip().upper() in _FF_ION_RESNAME_ELEMENTS for c in comp_table_for_check
+    ):
+        elements_col = _fix_mdtraj_ion_elements(
+            atoms, elements_col, comp_col, atom_count
+        )
+
     bonds = None
     bond_orders = None
     bonds_complete: Optional[bool] = None
@@ -1596,21 +1794,69 @@ def _pack_mdtraj_topology(
                     res_change[0] = True
                     res_change[1:] = dense_res[1:] != dense_res[:-1]
                     first_atoms = np.flatnonzero(res_change).tolist()
-                    for a_prev, a_curr in zip(first_atoms, first_atoms[1:]):
+                    n_runs = len(first_atoms)
+                    for k in range(n_runs - 1):
+                        a_prev = first_atoms[k]
+                        a_curr = first_atoms[k + 1]
+                        dseq = int(seq_ids[a_curr]) - int(seq_ids[a_prev])
+                        if dseq != 1 and dseq != -1:
+                            continue
+                        r_p = int(dense_res[a_prev])
+                        r_c = int(dense_res[a_curr])
+                        if counts[r_p] < 2 or counts[r_c] < 2:
+                            continue
                         res_prev = atoms[a_prev].residue
                         res_curr = atoms[a_curr].residue
+                        if res_prev.chain.index != res_curr.chain.index:
+                            continue
+                        comp_prev = res_prev.name.strip().upper()
+                        comp_curr = res_curr.name.strip().upper()
                         if (
-                            res_prev.chain.index == res_curr.chain.index
-                            and res_prev.name.strip().upper() in _NUCLEIC_RESNAMES
-                            and res_curr.name.strip().upper() in _NUCLEIC_RESNAMES
-                            and abs(int(seq_ids[a_curr]) - int(seq_ids[a_prev])) == 1
+                            comp_prev not in _NUCLEIC_RESNAMES
+                            or comp_curr not in _NUCLEIC_RESNAMES
                         ):
-                            r_p = int(dense_res[a_prev])
-                            r_c = int(dense_res[a_curr])
-                            pair = (r_p, r_c) if r_p < r_c else (r_c, r_p)
-                            if pair not in inter_set:
-                                bonds_complete = False
-                                break
+                            continue
+                        if dseq == 1:
+                            comp_5p, comp_3p = comp_prev, comp_curr
+                            r_5p, r_3p = r_p, r_c
+                            s_5p, e_5p = a_prev, a_curr
+                            s_3p, e_3p = (
+                                a_curr,
+                                first_atoms[k + 2] if k + 2 < n_runs else atom_count,
+                            )
+                        else:
+                            comp_5p, comp_3p = comp_curr, comp_prev
+                            r_5p, r_3p = r_c, r_p
+                            s_5p, e_5p = (
+                                a_curr,
+                                first_atoms[k + 2] if k + 2 < n_runs else atom_count,
+                            )
+                            s_3p, e_3p = a_prev, a_curr
+                        if comp_5p.endswith("3") and comp_3p.endswith("5"):
+                            continue
+                        pair = (r_p, r_c) if r_p < r_c else (r_c, r_p)
+                        if pair in inter_set:
+                            continue
+                        atoms_5p = (
+                            range(s_5p, e_5p)
+                            if e_5p - s_5p == int(counts[r_5p])
+                            else np.flatnonzero(dense_res == r_5p).tolist()
+                        )
+                        atoms_3p = (
+                            range(s_3p, e_3p)
+                            if e_3p - s_3p == int(counts[r_3p])
+                            else np.flatnonzero(dense_res == r_3p).tolist()
+                        )
+                        has_o3 = any(
+                            atom_names[ai].strip().upper() in _NUCLEIC_O3_NAMES
+                            for ai in atoms_5p
+                        )
+                        has_p = any(
+                            atom_names[ai].strip().upper() == "P" for ai in atoms_3p
+                        )
+                        if has_o3 and has_p:
+                            bonds_complete = False
+                            break
 
             # 4. Missing covalent/disulfide inter-residue bonds (e.g. MDTraj load_pdbx).
             if bonds_complete is None and xyz0_arr is not None:

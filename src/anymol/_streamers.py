@@ -11,7 +11,6 @@ from __future__ import annotations
 import array
 import atexit
 import collections
-import errno
 import math
 import os
 import pathlib
@@ -33,13 +32,11 @@ _MAX_INDEX_CACHE = 64
 _MAX_NETCDF_HEADER_BYTES = 16 * 1024 * 1024
 _HEADER_SCAN_WINDOW_BYTES = 64 * 1024
 _LAMMPS_SCAN_CHUNK_BYTES = 1024 * 1024
-_MAX_PREADV_BYTES = 0x7FFF0000
 _TRR_HEADER_PROBE_BYTES = 320
 _MAX_FLOAT32 = 3.4028234663852886e38
 
 _HOST_LITTLE_ENDIAN = sys.byteorder == "little"
 _HAS_PREAD = hasattr(os, "pread")
-_HAS_PREADV = hasattr(os, "preadv")
 _O_NONBLOCK: int = getattr(os, "O_NONBLOCK", 0)
 _OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0) | _O_NONBLOCK
 
@@ -50,7 +47,6 @@ _XTC_MAX_SMALLIDX = 72
 _TRR_MAGIC = 1993
 
 _TIMESTEP_NEEDLE = b"ITEM: TIMESTEP"
-_LAMMPS_NUM_CHARS = b"0123456789+-.eE \t\r\n"
 
 _CACHE_LOCK = threading.Lock()
 _INDEX_CACHE: collections.OrderedDict[tuple[str, str, int, int], Any] = (
@@ -191,6 +187,92 @@ def _decode_interleaved_planar_f32(
     return out_arr.tobytes()
 
 
+def _validate_cell(
+    a: float,
+    b: float,
+    c: float,
+    alpha: float,
+    beta: float,
+    gamma: float,
+) -> Optional[tuple[float, float, float, float, float, float]]:
+    """Return validated `(a, b, c, alpha_deg, beta_deg, gamma_deg)` or None."""
+    if not (
+        math.isfinite(a)
+        and math.isfinite(b)
+        and math.isfinite(c)
+        and math.isfinite(alpha)
+        and math.isfinite(beta)
+        and math.isfinite(gamma)
+    ):
+        return None
+    if a <= 0.0 or b <= 0.0 or c <= 0.0:
+        return None
+    if not (0.0 < alpha < 180.0 and 0.0 < beta < 180.0 and 0.0 < gamma < 180.0):
+        return None
+    ca = math.cos(math.radians(alpha))
+    cb = math.cos(math.radians(beta))
+    cg = math.cos(math.radians(gamma))
+    vol_sq = 1.0 - ca * ca - cb * cb - cg * cg + 2.0 * ca * cb * cg
+    if not math.isfinite(vol_sq) or vol_sq <= 1e-12:
+        return None
+    return (float(a), float(b), float(c), float(alpha), float(beta), float(gamma))
+
+
+def _box_matrix_to_cell(
+    v_a: tuple[float, float, float],
+    v_b: tuple[float, float, float],
+    v_c: tuple[float, float, float],
+) -> Optional[tuple[float, float, float, float, float, float]]:
+    """Convert 3 basis vectors in Å to `(a, b, c, alpha_deg, beta_deg, gamma_deg)`."""
+    ax, ay, az = v_a
+    bx, by, bz = v_b
+    cx, cy, cz = v_c
+    if not (
+        math.isfinite(ax)
+        and math.isfinite(ay)
+        and math.isfinite(az)
+        and math.isfinite(bx)
+        and math.isfinite(by)
+        and math.isfinite(bz)
+        and math.isfinite(cx)
+        and math.isfinite(cy)
+        and math.isfinite(cz)
+    ):
+        return None
+    a = math.hypot(ax, ay, az)
+    b = math.hypot(bx, by, bz)
+    c = math.hypot(cx, cy, cz)
+    if not (math.isfinite(a) and math.isfinite(b) and math.isfinite(c)):
+        return None
+    if a <= 0.0 or b <= 0.0 or c <= 0.0:
+        return None
+    det = ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)
+    if not math.isfinite(det) or abs(det) <= 1e-6:
+        return None
+    cos_alpha = max(-1.0, min(1.0, (bx * cx + by * cy + bz * cz) / (b * c)))
+    cos_beta = max(-1.0, min(1.0, (ax * cx + ay * cy + az * cz) / (a * c)))
+    cos_gamma = max(-1.0, min(1.0, (ax * bx + ay * by + az * bz) / (a * b)))
+    return _validate_cell(
+        a,
+        b,
+        c,
+        math.degrees(math.acos(cos_alpha)),
+        math.degrees(math.acos(cos_beta)),
+        math.degrees(math.acos(cos_gamma)),
+    )
+
+
+def _format_cell_header(
+    cell: Optional[tuple[float, float, float, float, float, float]],
+) -> dict[str, str]:
+    if cell is None:
+        return {}
+    a, b, c, alpha, beta, gamma = cell
+    return {
+        "X-Anymol-Cell": (f"{a:.9g},{b:.9g},{c:.9g},{alpha:.9g},{beta:.9g},{gamma:.9g}")
+    }
+
+
 class LocalTrajectoryStreamer:
     """Base class for out-of-core local trajectory streamers."""
 
@@ -282,10 +364,14 @@ class LocalTrajectoryStreamer:
         result = self.read_wire_frame(frame)
         if result is None:
             raise RuntimeError("Trajectory stream is closed.")
-        _headers, payload = result
+        headers, payload = result
+        meta: dict[str, Any] = {}
         if self.wire_encoding == "xtc":
-            return {"encoding": "xtc"}, payload
-        return {}, payload
+            meta["encoding"] = "xtc"
+        cell_header = headers.get("X-Anymol-Cell")
+        if cell_header:
+            meta["cell"] = [float(part) for part in cell_header.split(",")]
+        return meta, payload
 
     def close(self) -> None:
         with self._close_lock:
@@ -447,6 +533,32 @@ class _XtcStreamer(LocalTrajectoryStreamer):
 # ---------------------------------------------------------------------------
 
 
+def _parse_dcd_cell(
+    vals: tuple[float, float, float, float, float, float],
+) -> Optional[tuple[float, float, float, float, float, float]]:
+    """Parse DCD 6-double unitcell block into `(a, b, c, alpha, beta, gamma)`."""
+    if not all(math.isfinite(v) for v in vals):
+        return None
+    c0, c1, c2, c3, c4, c5 = vals
+    # CHARMM / NAMD > 2.5 cosine order: [A, cos(gamma), B, cos(beta), cos(alpha), C]
+    if -1.0 <= c1 <= 1.0 and -1.0 <= c3 <= 1.0 and -1.0 <= c4 <= 1.0:
+        if c0 <= 0.0 or c2 <= 0.0 or c5 <= 0.0:
+            return None
+        return _validate_cell(
+            c0,
+            c2,
+            c5,
+            90.0 - math.degrees(math.asin(c4)),
+            90.0 - math.degrees(math.asin(c3)),
+            90.0 - math.degrees(math.asin(c1)),
+        )
+    if min(c0, c1, c2, c3, c4, c5) < 0.0 or max(c1, c3, c4) > 180.0:
+        # New CHARMM symmetric box matrix: [Hxx, Hxy, Hyy, Hxz, Hyz, Hzz]
+        return _box_matrix_to_cell((c0, c1, c3), (c1, c2, c4), (c3, c4, c5))
+    # NAMD 2.5 direct degrees: [A, gamma, B, beta, alpha, C]
+    return _validate_cell(c0, c2, c5, c4, c3, c1)
+
+
 class _DcdStreamer(LocalTrajectoryStreamer):
     wire_encoding = "float32"
 
@@ -466,11 +578,14 @@ class _DcdStreamer(LocalTrajectoryStreamer):
         self._needs_byteswap = (endian == "<") != _HOST_LITTLE_ENDIAN
         self._first_frame_offset = first_frame_offset
         self._extra_bytes = extra_bytes
+        self._has_unitcell = extra_bytes == 56
         self._frame_stride = frame_stride
         self._axis_data_bytes = atom_count * 4
         self._axis_block_bytes = 8 + self._axis_data_bytes
         self._coord_slab_bytes = 3 * self._axis_block_bytes
-        self._marker_struct = struct.Struct(f"{endian}6i")
+        self._cell_struct = struct.Struct(f"{endian}i6di")
+        self._i32_struct = struct.Struct(f"{endian}i")
+        self._2i32_struct = struct.Struct(f"{endian}2i")
 
     @classmethod
     def open(cls, fd: int, file_size: int) -> Optional[_DcdStreamer]:
@@ -587,92 +702,54 @@ class _DcdStreamer(LocalTrajectoryStreamer):
             frame_stride=frame_stride,
         )
 
-    def _read_slab_preadv(
-        self, fd: int, slab_offset: int, out: bytearray, markers: bytearray
-    ) -> bool:
-        axis = self._axis_data_bytes
-        mv_m = memoryview(markers)
-        mv_o = memoryview(out)
-        iov: list[memoryview] = [
-            mv_m[0:4],
-            mv_o[0:axis],
-            mv_m[4:12],
-            mv_o[axis : 2 * axis],
-            mv_m[12:20],
-            mv_o[2 * axis : 3 * axis],
-            mv_m[20:24],
-        ]
-        total = 0
-        idx = 0
-        target = self._coord_slab_bytes
-        while total < target:
-            try:
-                got = os.preadv(fd, iov[idx:], slab_offset + total)
-            except OSError as exc:
-                if exc.errno in (errno.ENOSYS, errno.EINVAL):
-                    return False
-                raise
-            if got == 0:
-                raise EOFError(
-                    f"Unexpected EOF reading DCD frame at offset {slab_offset + total}."
-                )
-            total += got
-            if total < target:
-                rem = got
-                while idx < len(iov) and rem >= len(iov[idx]):
-                    rem -= len(iov[idx])
-                    idx += 1
-                if idx < len(iov) and rem > 0:
-                    iov[idx] = iov[idx][rem:]
-        return True
-
     def read_wire_frame(
         self, frame: int
     ) -> Optional[tuple[dict[str, str], bytes | bytearray | memoryview]]:
         if not 0 <= frame < self.frame_count:
             raise IndexError(f"Trajectory frame {frame} is out of range.")
-        fd = self._acquire_fd()
-        if fd is None:
-            return None
-        try:
-            slab_offset = (
-                self._first_frame_offset
-                + frame * self._frame_stride
-                + self._extra_bytes
+        frame_offset = self._first_frame_offset + frame * self._frame_stride
+        if self._has_unitcell:
+            slab = self._pread_exact(frame_offset, 56 + self._coord_slab_bytes)
+            coord_base = 56
+        else:
+            slab = self._pread_exact(
+                frame_offset + self._extra_bytes, self._coord_slab_bytes
             )
-            axis = self._axis_data_bytes
-            out = bytearray(3 * axis)
-            markers = bytearray(24)
+            coord_base = 0
+        if slab is None:
+            return None
 
-            used_preadv = False
-            if _HAS_PREADV and self._coord_slab_bytes <= _MAX_PREADV_BYTES:
-                used_preadv = self._read_slab_preadv(fd, slab_offset, out, markers)
+        cell = None
+        if self._has_unitcell:
+            m_pre, c0, c1, c2, c3, c4, c5, m_post = self._cell_struct.unpack_from(
+                slab, 0
+            )
+            if m_pre != 48 or m_post != 48:
+                raise ValueError(f"Corrupted DCD unitcell block at frame {frame}.")
+            cell = _parse_dcd_cell((c0, c1, c2, c3, c4, c5))
 
-            if not used_preadv:
-                slab = self._pread_exact_fd(fd, slab_offset, self._coord_slab_bytes)
-                blk = self._axis_block_bytes
-                markers[0:4] = slab[0:4]
-                out[0:axis] = slab[4 : 4 + axis]
-                markers[4:8] = slab[4 + axis : blk]
-                markers[8:12] = slab[blk : blk + 4]
-                out[axis : 2 * axis] = slab[blk + 4 : blk + 4 + axis]
-                markers[12:16] = slab[blk + 4 + axis : 2 * blk]
-                markers[16:20] = slab[2 * blk : 2 * blk + 4]
-                out[2 * axis : 3 * axis] = slab[2 * blk + 4 : 2 * blk + 4 + axis]
-                markers[20:24] = slab[2 * blk + 4 + axis : 3 * blk]
-        finally:
-            self._release_fd()
-
-        m0, m1, m2, m3, m4, m5 = self._marker_struct.unpack_from(markers, 0)
+        mv = memoryview(slab)[coord_base:]
+        axis = self._axis_data_bytes
+        blk = self._axis_block_bytes
+        m0 = self._i32_struct.unpack_from(mv, 0)[0]
+        m1, m2 = self._2i32_struct.unpack_from(mv, 4 + axis)
+        m3, m4 = self._2i32_struct.unpack_from(mv, blk + 4 + axis)
+        m5 = self._i32_struct.unpack_from(mv, 2 * blk + 4 + axis)[0]
         if not (m0 == m1 == m2 == m3 == m4 == m5 == axis):
             raise ValueError(f"Corrupted DCD coordinate block at frame {frame}.")
 
+        out = bytearray(3 * axis)
+        out[0:axis] = mv[4 : 4 + axis]
+        out[axis : 2 * axis] = mv[blk + 4 : blk + 4 + axis]
+        out[2 * axis : 3 * axis] = mv[2 * blk + 4 : 2 * blk + 4 + axis]
+
+        headers = _format_cell_header(cell)
         if self._needs_byteswap:
             arr = array.array("f")
             arr.frombytes(out)
             arr.byteswap()
-            return {}, arr.tobytes()
-        return {}, out
+            return headers, arr.tobytes()
+        return headers, out
 
 
 # ---------------------------------------------------------------------------
@@ -682,6 +759,8 @@ class _DcdStreamer(LocalTrajectoryStreamer):
 
 class _TrrHeader(NamedTuple):
     endian: str
+    box_offset_in_frame: int
+    box_bytes: int
     coord_offset_in_frame: int
     coord_bytes: int
     frame_stride: int
@@ -690,10 +769,25 @@ class _TrrHeader(NamedTuple):
 
 
 class _TrrIndex(NamedTuple):
+    box_offsets: array.array[int]
+    box_bytes: array.array[int]
     coord_offsets: array.array[int]
     coord_bytes: array.array[int]
     double_flags: bytearray
     little_flags: bytearray
+
+
+def _parse_trr_box(
+    raw_box: bytes | memoryview, *, endian: str, double_precision: bool
+) -> Optional[tuple[float, float, float, float, float, float]]:
+    b = struct.unpack_from(
+        f"{endian}9d" if double_precision else f"{endian}9f", raw_box, 0
+    )
+    return _box_matrix_to_cell(
+        (b[0] * 10.0, b[1] * 10.0, b[2] * 10.0),
+        (b[3] * 10.0, b[4] * 10.0, b[5] * 10.0),
+        (b[6] * 10.0, b[7] * 10.0, b[8] * 10.0),
+    )
 
 
 def _parse_trr_header(buf: bytes | memoryview, avail: int) -> Optional[_TrrHeader]:
@@ -786,6 +880,8 @@ def _parse_trr_header(buf: bytes | memoryview, avail: int) -> Optional[_TrrHeade
         return None
     return _TrrHeader(
         endian=endian,
+        box_offset_in_frame=after_header,
+        box_bytes=box_size,
         coord_offset_in_frame=coord_offset_in_frame,
         coord_bytes=coord_size,
         frame_stride=frame_stride,
@@ -811,6 +907,8 @@ def _scan_trr_file(
     is_uniform = hdr0.coord_bytes > 0
     uniform_count = 1 if is_uniform else 0
     atom_count = hdr0.natoms if hdr0.coord_bytes > 0 else 0
+    box_offsets = array.array("Q")
+    box_bytes = array.array("I")
     coord_offsets = array.array("Q")
     coord_bytes = array.array("I")
     double_flags = bytearray()
@@ -824,10 +922,15 @@ def _scan_trr_file(
         dbl = 1 if hdr0.double_precision else 0
         lit = 1 if hdr0.endian == "<" else 0
         stride = hdr0.frame_stride
+        b_off = hdr0.box_offset_in_frame
+        b_len = hdr0.box_bytes
         c_off = hdr0.coord_offset_in_frame
         c_len = hdr0.coord_bytes
         for idx_i in range(uniform_count):
-            coord_offsets.append(idx_i * stride + c_off)
+            base = idx_i * stride
+            box_offsets.append(base + b_off)
+            box_bytes.append(b_len)
+            coord_offsets.append(base + c_off)
             coord_bytes.append(c_len)
         double_flags.extend(bytes([dbl]) * uniform_count)
         little_flags.extend(bytes([lit]) * uniform_count)
@@ -871,6 +974,8 @@ def _scan_trr_file(
                 atom_count = hdr.natoms
             elif hdr.natoms != atom_count:
                 return None
+            box_offsets.append(offset + hdr.box_offset_in_frame)
+            box_bytes.append(hdr.box_bytes)
             coord_offsets.append(offset + hdr.coord_offset_in_frame)
             coord_bytes.append(hdr.coord_bytes)
             double_flags.append(1 if hdr.double_precision else 0)
@@ -887,7 +992,14 @@ def _scan_trr_file(
         atom_count,
         len(coord_offsets),
         None,
-        _TrrIndex(coord_offsets, coord_bytes, double_flags, little_flags),
+        _TrrIndex(
+            box_offsets,
+            box_bytes,
+            coord_offsets,
+            coord_bytes,
+            double_flags,
+            little_flags,
+        ),
     )
 
 
@@ -945,33 +1057,62 @@ class _TrrStreamer(LocalTrajectoryStreamer):
             raise IndexError(f"Trajectory frame {frame} is out of range.")
         idx = self._index
         if idx is not None:
-            raw = self._pread_exact(idx.coord_offsets[frame], idx.coord_bytes[frame])
-            if raw is None:
-                return None
+            box_offset = idx.box_offsets[frame]
+            box_len = idx.box_bytes[frame]
+            coord_offset = idx.coord_offsets[frame]
+            coord_len = idx.coord_bytes[frame]
             endian = "<" if idx.little_flags[frame] else ">"
-            coords = _decode_interleaved_planar_f32(
-                raw,
-                self.atom_count,
-                endian=endian,
-                double_precision=bool(idx.double_flags[frame]),
-                scale=10.0,
-            )
-            return {}, coords
+            double_precision = bool(idx.double_flags[frame])
+        else:
+            uniform = self._uniform
+            assert uniform is not None
+            base = frame * uniform.frame_stride
+            box_offset = base + uniform.box_offset_in_frame
+            box_len = uniform.box_bytes
+            coord_offset = base + uniform.coord_offset_in_frame
+            coord_len = uniform.coord_bytes
+            endian = uniform.endian
+            double_precision = uniform.double_precision
 
-        uniform = self._uniform
-        assert uniform is not None
-        coord_offset = frame * uniform.frame_stride + uniform.coord_offset_in_frame
-        raw = self._pread_exact(coord_offset, uniform.coord_bytes)
-        if raw is None:
+        expected_box = 72 if double_precision else 36
+        has_box = box_len >= expected_box
+        fd = self._acquire_fd()
+        if fd is None:
             return None
+        try:
+            if (
+                has_box
+                and coord_offset >= box_offset
+                and coord_offset - box_offset <= box_len + 4096
+            ):
+                gap = coord_offset - box_offset
+                span = self._pread_exact_fd(fd, box_offset, gap + coord_len)
+                mv = memoryview(span)
+                raw_box: Optional[bytes | memoryview] = mv[:expected_box]
+                raw_coords: bytes | memoryview = mv[gap:]
+            else:
+                raw_box = (
+                    self._pread_exact_fd(fd, box_offset, expected_box)
+                    if has_box
+                    else None
+                )
+                raw_coords = self._pread_exact_fd(fd, coord_offset, coord_len)
+        finally:
+            self._release_fd()
+
         coords = _decode_interleaved_planar_f32(
-            raw,
+            raw_coords,
             self.atom_count,
-            endian=uniform.endian,
-            double_precision=uniform.double_precision,
+            endian=endian,
+            double_precision=double_precision,
             scale=10.0,
         )
-        return {}, coords
+        cell = (
+            _parse_trr_box(raw_box, endian=endian, double_precision=double_precision)
+            if raw_box is not None
+            else None
+        )
+        return _format_cell_header(cell), coords
 
 
 # ---------------------------------------------------------------------------
@@ -983,6 +1124,14 @@ class _NetcdfNeedMore(Exception):
     pass
 
 
+class _NetcdfCellVar(NamedTuple):
+    offset: int
+    double_precision: bool
+    is_record: bool
+    scale_factor: float
+    add_offset: float
+
+
 class _NetcdfHeader(NamedTuple):
     atom_count: int
     frame_count: int
@@ -992,6 +1141,8 @@ class _NetcdfHeader(NamedTuple):
     double_precision: bool
     scale_factor: float
     add_offset: float
+    cell_lengths: Optional[_NetcdfCellVar] = None
+    cell_angles: Optional[_NetcdfCellVar] = None
 
 
 _NC_TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 4, 6: 8}
@@ -1105,25 +1256,28 @@ def _parse_netcdf_v3_header(fd: int, file_size: int) -> Optional[_NetcdfHeader]:
                 return None
 
             record_step = 0
-            coord_var: Optional[
-                tuple[int, int, int, list[int], bool, dict[str, float]]
-            ] = None
+            raw_vars: dict[
+                str, tuple[int, int, int, list[int], bool, dict[str, float]]
+            ] = {}
             for _ in range(var_count):
                 vname = read_str()
                 ndim = u32()
                 if ndim > 64:
                     return None
                 vdims = [u32() for _ in range(ndim)]
-                vattrs = read_attrs(capture=vname == "coordinates")
+                vattrs = read_attrs(
+                    capture=vname in ("coordinates", "cell_lengths", "cell_angles")
+                )
                 vtype = u32()
                 vsize = u32()
                 voffset = u64() if version == 2 else u32()
                 is_record = bool(vdims) and vdims[0] == record_dim_id
                 if is_record:
                     record_step += vsize
-                if vname == "coordinates":
-                    coord_var = (voffset, vsize, vtype, vdims, is_record, vattrs)
+                if vname in ("coordinates", "cell_lengths", "cell_angles"):
+                    raw_vars[vname] = (voffset, vsize, vtype, vdims, is_record, vattrs)
 
+            coord_var = raw_vars.get("coordinates")
             if coord_var is None:
                 return None
             voffset, _vsize, vtype, vdims, is_record, vattrs = coord_var
@@ -1162,6 +1316,42 @@ def _parse_netcdf_v3_header(fd: int, file_size: int) -> Optional[_NetcdfHeader]:
             if frame_count <= 0:
                 return None
 
+            def resolve_cell_var(name: str) -> Optional[_NetcdfCellVar]:
+                spec = raw_vars.get(name)
+                if spec is None:
+                    return None
+                c_off, _c_sz, c_type, c_dims, c_rec, c_attrs = spec
+                if c_type not in (5, 6):
+                    return None
+                if c_rec:
+                    if not is_record or len(c_dims) != 2 or c_dims[0] != record_dim_id:
+                        return None
+                    dim3 = c_dims[1]
+                else:
+                    if len(c_dims) != 1:
+                        return None
+                    dim3 = c_dims[0]
+                if not (0 <= dim3 < len(dims)) or dims[dim3][1] != 3:
+                    return None
+                c_bytes = 24 if c_type == 6 else 12
+                last_end = (
+                    c_off + ((frame_count - 1) * stride if c_rec else 0) + c_bytes
+                )
+                if c_off < pos or last_end > file_size:
+                    return None
+                return _NetcdfCellVar(
+                    offset=c_off,
+                    double_precision=c_type == 6,
+                    is_record=c_rec,
+                    scale_factor=c_attrs.get("scale_factor", 1.0),
+                    add_offset=c_attrs.get("add_offset", 0.0),
+                )
+
+            cell_lengths = resolve_cell_var("cell_lengths")
+            cell_angles = (
+                resolve_cell_var("cell_angles") if cell_lengths is not None else None
+            )
+
             return _NetcdfHeader(
                 atom_count=atom_count,
                 frame_count=frame_count,
@@ -1171,6 +1361,8 @@ def _parse_netcdf_v3_header(fd: int, file_size: int) -> Optional[_NetcdfHeader]:
                 double_precision=elem_bytes == 8,
                 scale_factor=vattrs.get("scale_factor", 1.0),
                 add_offset=vattrs.get("add_offset", 0.0),
+                cell_lengths=cell_lengths,
+                cell_angles=cell_angles,
             )
         except _NetcdfNeedMore:
             if read < file_size and window < _MAX_NETCDF_HEADER_BYTES:
@@ -1192,6 +1384,8 @@ class _NctrajStreamer(LocalTrajectoryStreamer):
         self._double_precision = hdr.double_precision
         self._scale_factor = hdr.scale_factor
         self._add_offset = hdr.add_offset
+        self._cell_lengths = hdr.cell_lengths
+        self._cell_angles = hdr.cell_angles
 
     @classmethod
     def open(
@@ -1207,16 +1401,45 @@ class _NctrajStreamer(LocalTrajectoryStreamer):
             return None
         return cls(fd, hdr)
 
+    def _read_cell_vec3_fd(
+        self, fd: int, var: _NetcdfCellVar, frame: int
+    ) -> tuple[float, float, float]:
+        nbytes = 24 if var.double_precision else 12
+        pos = var.offset + (frame * self._stride if var.is_record else 0)
+        raw = self._pread_exact_fd(fd, pos, nbytes)
+        v0, v1, v2 = struct.unpack_from(
+            ">3d" if var.double_precision else ">3f", raw, 0
+        )
+        s = var.scale_factor
+        b = var.add_offset
+        if s == 1.0 and b == 0.0:
+            return float(v0), float(v1), float(v2)
+        return float(v0) * s + b, float(v1) * s + b, float(v2) * s + b
+
     def read_wire_frame(
         self, frame: int
     ) -> Optional[tuple[dict[str, str], bytes | bytearray | memoryview]]:
         if not 0 <= frame < self.frame_count:
             raise IndexError(f"Trajectory frame {frame} is out of range.")
-        raw = self._pread_exact(
-            self._coord_offset + frame * self._stride, self._coord_bytes
-        )
-        if raw is None:
+        fd = self._acquire_fd()
+        if fd is None:
             return None
+        try:
+            raw = self._pread_exact_fd(
+                fd, self._coord_offset + frame * self._stride, self._coord_bytes
+            )
+            cell = None
+            if self._cell_lengths is not None:
+                a, b, c = self._read_cell_vec3_fd(fd, self._cell_lengths, frame)
+                if self._cell_angles is not None:
+                    alpha, beta, gamma = self._read_cell_vec3_fd(
+                        fd, self._cell_angles, frame
+                    )
+                else:
+                    alpha, beta, gamma = 90.0, 90.0, 90.0
+                cell = _validate_cell(a, b, c, alpha, beta, gamma)
+        finally:
+            self._release_fd()
         coords = _decode_interleaved_planar_f32(
             raw,
             self.atom_count,
@@ -1225,7 +1448,7 @@ class _NctrajStreamer(LocalTrajectoryStreamer):
             scale=self._scale_factor,
             offset=self._add_offset,
         )
-        return {}, coords
+        return _format_cell_header(cell), coords
 
 
 class _Hdf5NctrajStreamer(LocalTrajectoryStreamer):
@@ -1301,6 +1524,7 @@ class _Hdf5NctrajStreamer(LocalTrajectoryStreamer):
         np = _try_numpy()
         if np is None:
             return None
+        cell = None
         with self._close_lock:
             reader = self._reader
             if reader is None:
@@ -1308,12 +1532,22 @@ class _Hdf5NctrajStreamer(LocalTrajectoryStreamer):
             if self._backend == "mdanalysis":
                 ts = reader[frame]
                 pos = np.asarray(ts.positions, dtype=np.float32)
+                dims = ts.dimensions
+                if dims is not None and len(dims) == 6:
+                    cell = _validate_cell(*(float(v) for v in dims))
             else:
                 reader.seek(frame)
-                coords, _, _, _ = reader.read(n_frames=1)
+                coords, _, cell_lengths, cell_angles = reader.read(n_frames=1)
                 pos = np.asarray(coords[0], dtype=np.float32)
+                if cell_lengths is not None and len(cell_lengths) > 0:
+                    a, b, c = (float(v) for v in cell_lengths[0])
+                    if cell_angles is not None and len(cell_angles) > 0:
+                        alpha, beta, gamma = (float(v) for v in cell_angles[0])
+                    else:
+                        alpha, beta, gamma = 90.0, 90.0, 90.0
+                    cell = _validate_cell(a, b, c, alpha, beta, gamma)
         planar = np.ascontiguousarray(pos.T, dtype="<f4")
-        return {}, memoryview(planar).cast("B")
+        return _format_cell_header(cell), memoryview(planar).cast("B")
 
     def close(self) -> None:
         with self._close_lock:
@@ -1490,7 +1724,23 @@ def _parse_lammpstrj_header(raw: bytes) -> Optional[_LammpsHeader]:
     )
 
 
-def _decode_lammpstrj_frame(raw: bytes, expected_atoms: int) -> bytes | memoryview:
+def _lammps_header_cell(
+    hdr: _LammpsHeader,
+) -> Optional[tuple[float, float, float, float, float, float]]:
+    if hdr.box_xy == 0.0 and hdr.box_xz == 0.0 and hdr.box_yz == 0.0:
+        return _validate_cell(
+            hdr.box_len_x, hdr.box_len_y, hdr.box_len_z, 90.0, 90.0, 90.0
+        )
+    return _box_matrix_to_cell(
+        (hdr.box_len_x, 0.0, 0.0),
+        (hdr.box_xy, hdr.box_len_y, 0.0),
+        (hdr.box_xz, hdr.box_yz, hdr.box_len_z),
+    )
+
+
+def _decode_lammpstrj_frame(
+    raw: bytes, expected_atoms: int
+) -> tuple[dict[str, str], bytes]:
     hdr = _parse_lammpstrj_header(raw)
     if hdr is None:
         raise ValueError("Invalid or incomplete LAMMPS trajectory frame.")
@@ -1503,108 +1753,8 @@ def _decode_lammpstrj_frame(raw: bytes, expected_atoms: int) -> bytes | memoryvi
     any_scaled = hdr.x_scaled or hdr.y_scaled or hdr.z_scaled
     has_len_y = hdr.box_len_y > 0.0 and math.isfinite(1.0 / hdr.box_len_y)
     has_len_z = hdr.box_len_z > 0.0 and math.isfinite(1.0 / hdr.box_len_z)
-    table_bytes = raw[hdr.data_start :]
     n_cols = len(hdr.cols)
 
-    np = _try_numpy()
-    if (
-        np is not None
-        and table_bytes
-        and not table_bytes.translate(None, _LAMMPS_NUM_CHARS)
-    ):
-        raw_u8 = np.frombuffer(table_bytes, dtype=np.uint8)
-        is_tok = raw_u8 > 32
-        tok_start = np.empty(raw_u8.size, dtype=np.bool_)
-        tok_start[0] = is_tok[0]
-        if raw_u8.size > 1:
-            tok_start[1:] = is_tok[1:] & ~is_tok[:-1]
-        is_nl = raw_u8 == 10
-        if b"\r" in table_bytes:
-            is_cr = raw_u8 == 13
-            if raw_u8.size > 1:
-                is_cr[:-1] &= raw_u8[1:] != 10
-            is_nl = is_nl | is_cr
-        nl_idx = np.flatnonzero(is_nl)
-        csum = np.cumsum(tok_start, dtype=np.int64)
-        if nl_idx.size > 0:
-            ends = csum[nl_idx]
-            if nl_idx[-1] < raw_u8.size - 1:
-                ends = np.append(ends, csum[-1])
-        else:
-            ends = csum[-1:]
-        counts = np.empty_like(ends)
-        counts[0] = ends[0]
-        if ends.size > 1:
-            counts[1:] = ends[1:] - ends[:-1]
-        nonzero = counts[counts > 0]
-        rows_uniform = nonzero.size == natoms and bool(np.all(nonzero == n_cols))
-
-        if rows_uniform:
-            vals = np.fromstring(table_bytes.decode("ascii"), dtype=np.float64, sep=" ")
-            if vals.size == natoms * n_cols:
-                table = vals.reshape(natoms, n_cols)
-                x = table[:, hdr.x_col]
-                y = table[:, hdr.y_col]
-                z = table[:, hdr.z_col]
-                if not (
-                    bool(np.isfinite(x).all())
-                    and bool(np.isfinite(y).all())
-                    and bool(np.isfinite(z).all())
-                ):
-                    raise ValueError("Invalid coordinate value in LAMMPS frame.")
-
-                if any_scaled:
-                    if hdr.z_scaled:
-                        zs = z
-                        z_cart = z * hdr.box_len_z + hdr.box_lo_z
-                    else:
-                        zs = (
-                            (z - hdr.box_lo_z) / hdr.box_len_z
-                            if has_len_z
-                            else np.zeros_like(z)
-                        )
-                        z_cart = z
-                    if hdr.y_scaled:
-                        ys = y
-                        y_cart = y * hdr.box_len_y + zs * hdr.box_yz + hdr.box_lo_y
-                    else:
-                        ys = (
-                            (y - hdr.box_lo_y - zs * hdr.box_yz) / hdr.box_len_y
-                            if has_len_y
-                            else np.zeros_like(y)
-                        )
-                        y_cart = y
-                    if hdr.x_scaled:
-                        x_cart = (
-                            x * hdr.box_len_x
-                            + ys * hdr.box_xy
-                            + zs * hdr.box_xz
-                            + hdr.box_lo_x
-                        )
-                    else:
-                        x_cart = x
-                    x, y, z = x_cart, y_cart, z_cart
-
-                if hdr.id_col >= 0:
-                    ids = table[:, hdr.id_col]
-                    if natoms > 1 and not bool(np.all(ids[1:] > ids[:-1])):
-                        if bool(np.isfinite(ids).all()) and bool(
-                            np.all(np.floor(ids) == ids)
-                        ):
-                            perm = np.argsort(ids, kind="stable")
-                            sorted_ids = ids[perm]
-                            if bool(np.all(sorted_ids[1:] > sorted_ids[:-1])):
-                                x = x[perm]
-                                y = y[perm]
-                                z = z[perm]
-
-                out = np.empty((3, natoms), dtype="<f4")
-                out[0] = x
-                out[1] = y
-                out[2] = z
-                return memoryview(out).cast("B")
-
-    # Pure-stdlib line parser (handles non-numeric extra columns and NumPy-free installs).
     xs = array.array("f", [0.0]) * natoms
     ys = array.array("f", [0.0]) * natoms
     zs = array.array("f", [0.0]) * natoms
@@ -1613,9 +1763,8 @@ def _decode_lammpstrj_frame(raw: bytes, expected_atoms: int) -> bytes | memoryvi
     in_order = True
     prev_id = -1
 
-    lines = table_bytes.splitlines()
     row = 0
-    for raw_line in lines:
+    for raw_line in raw[hdr.data_start :].splitlines():
         if row >= natoms:
             break
         parts = raw_line.split()
@@ -1693,6 +1842,7 @@ def _decode_lammpstrj_frame(raw: bytes, expected_atoms: int) -> bytes | memoryvi
     if row < natoms:
         raise ValueError(f"Truncated LAMMPS atom table at row {row}.")
 
+    headers = _format_cell_header(_lammps_header_cell(hdr))
     if ids_list is not None and valid_ids and not in_order:
         order = sorted(range(natoms), key=ids_list.__getitem__)
         if all(ids_list[order[k]] > ids_list[order[k - 1]] for k in range(1, natoms)):
@@ -1701,14 +1851,14 @@ def _decode_lammpstrj_frame(raw: bytes, expected_atoms: int) -> bytes | memoryvi
             out_arr.extend(zs[k] for k in order)
             if not _HOST_LITTLE_ENDIAN:
                 out_arr.byteswap()
-            return out_arr.tobytes()
+            return headers, out_arr.tobytes()
 
     out_arr = xs
     out_arr.extend(ys)
     out_arr.extend(zs)
     if not _HOST_LITTLE_ENDIAN:
         out_arr.byteswap()
-    return out_arr.tobytes()
+    return headers, out_arr.tobytes()
 
 
 class _LammpstrjStreamer(LocalTrajectoryStreamer):
@@ -1801,7 +1951,7 @@ class _LammpstrjStreamer(LocalTrajectoryStreamer):
         raw = self._pread_exact(self._offsets[frame], self._lengths[frame])
         if raw is None:
             return None
-        return {}, _decode_lammpstrj_frame(raw, self.atom_count)
+        return _decode_lammpstrj_frame(raw, self.atom_count)
 
 
 # ---------------------------------------------------------------------------

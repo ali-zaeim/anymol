@@ -96,11 +96,18 @@ const AMBER_CHARMM_RNA_NAMES = new Set([
 ]);
 
 const KNOWN_COFACTOR_NAMES = new Set([
-    'NEC', 'SAM', 'SAH', 'NAD', 'NAP', 'NDP', 'NAI', 'NHD',
-    'FAD', 'FMN', 'COA', 'ACO', 'ANP', 'GNP', 'ACP',
+    'NEC', 'SAM', 'SAH', 'NAD', 'NAP', 'NDP', 'NAI', 'NHD', 'NDO', 'NAJ',
+    'FAD', 'FMN', 'FDA', 'COA', 'ACO', 'CAA',
+    'ANP', 'GNP', 'ACP', 'PCP', 'GCP', 'APC', 'GPC', 'AGS', 'GSP',
     'AMP', 'ADP', 'ATP', 'GMP', 'GDP', 'GTP',
     'UMP', 'UDP', 'UTP', 'CMP', 'CDP', 'CTP', 'TMP', 'TDP', 'TTP',
-    'C2E', 'NEA', 'AD9', '3AD', 'SFG',
+    'IMP', 'IDP', 'ITP', 'XMP', 'XDP', 'XTP',
+    'DTP', 'DCT', 'DCP', 'DGT', 'DAT', 'DUP', 'DUT', 'DUD', 'DUM',
+    'DAD', 'DGD', 'DCD', 'DTD', 'DMP',
+    'UPG', 'MTA', 'ADN', 'URD', 'GUO', 'CYD', 'INO', 'THM',
+    'G2P', 'A2P', 'C2P', 'U2P', 'C5P', 'PCG', '5GP', '3GP', '2GP',
+    'G4P', 'G5P', 'PPGPP', 'AP4', 'AP5', 'GP4', 'UP4', 'CP4', 'APR', 'AR6',
+    'C2E', 'CDG', 'C2G', 'NEA', 'AD9', '3AD', 'SFG',
 ]);
 
 const EXTRA_WATER_NAMES = new Set([
@@ -109,7 +116,7 @@ const EXTRA_WATER_NAMES = new Set([
 ]);
 
 const EXTRA_ION_NAMES = new Set([
-    'NA+', 'CL-', 'K+', 'CA2+', 'MG2+', 'ZN2+', 'CS+', 'LI+', 'LIT',
+    'NA+', 'CL-', 'K+', 'CA2+', 'CA2', 'MG2+', 'ZN2+', 'CS+', 'LI+', 'LIT',
     'SOD', 'CLA', 'POT', 'CAL', 'CES',
 ]);
 
@@ -1094,6 +1101,9 @@ function inferResidueComponents(
     seqCol: IntColumnData,
     insCol: StringColumnData,
     recCol: StringColumnData,
+    typeSymbol: Column<string>,
+    bondCount: number,
+    readColumn: (name: string, allowedDtypes?: readonly DtypeCode[]) => NumericArray | null,
 ) {
     const {
         atomResOrdinal,
@@ -1166,6 +1176,136 @@ function inferResidueComponents(
         return hasC4 && hasC3 && hasO3 && hasC1;
     };
 
+    const hasDeoxyNucleicBackbone = (r: number): boolean => {
+        let hasP = false;
+        let hasC4 = false;
+        let hasC3 = false;
+        let hasO3 = false;
+        let hasC1 = false;
+        let count = 0;
+        if (!hasNonContiguousResidues) {
+            const start = resFirstAtom[r];
+            const end = r + 1 < resCount ? resFirstAtom[r + 1] : atomCount;
+            count = end - start;
+            for (let i = start; i < end; i++) {
+                const nm = anTable[anCodes ? anCodes[i] : 0];
+                if (nm === "O2'" || nm === 'O2*' || nm === "F2'" || nm === 'F2*') return false;
+                if (nm === 'P') hasP = true;
+                else if (nm === "C4'" || nm === 'C4*') hasC4 = true;
+                else if (nm === "C3'" || nm === 'C3*') hasC3 = true;
+                else if (nm === "O3'" || nm === 'O3*') hasO3 = true;
+                else if (nm === "C1'" || nm === 'C1*') hasC1 = true;
+            }
+        } else {
+            const gStart = resGroupOffsets![r];
+            const gEnd = resGroupOffsets![r + 1];
+            count = gEnd - gStart;
+            for (let g = gStart; g < gEnd; g++) {
+                const i = groupedAtoms![g];
+                const nm = anTable[anCodes ? anCodes[i] : 0];
+                if (nm === "O2'" || nm === 'O2*' || nm === "F2'" || nm === 'F2*') return false;
+                if (nm === 'P') hasP = true;
+                else if (nm === "C4'" || nm === 'C4*') hasC4 = true;
+                else if (nm === "C3'" || nm === 'C3*') hasC3 = true;
+                else if (nm === "O3'" || nm === 'O3*') hasO3 = true;
+                else if (nm === "C1'" || nm === 'C1*') hasC1 = true;
+            }
+        }
+        if (hasC4 && hasC3 && hasO3 && hasC1) return true;
+        const backboneHits = (hasP ? 1 : 0) + (hasC4 ? 1 : 0) + (hasO3 ? 1 : 0);
+        return backboneHits >= 2 || (count === 1 && backboneHits === 1);
+    };
+
+    const hasAnyNucleicBackboneAtom = (r: number): boolean => {
+        if (!hasNonContiguousResidues) {
+            const start = resFirstAtom[r];
+            const end = r + 1 < resCount ? resFirstAtom[r + 1] : atomCount;
+            for (let i = start; i < end; i++) {
+                const nm = anTable[anCodes ? anCodes[i] : 0];
+                if (
+                    nm === 'P'
+                    || nm === "C4'" || nm === 'C4*'
+                    || nm === "O3'" || nm === 'O3*'
+                    || nm === "C3'" || nm === 'C3*'
+                    || nm === "O5'" || nm === 'O5*'
+                ) return true;
+            }
+        } else {
+            const gStart = resGroupOffsets![r];
+            const gEnd = resGroupOffsets![r + 1];
+            for (let g = gStart; g < gEnd; g++) {
+                const nm = anTable[anCodes ? anCodes[groupedAtoms![g]] : 0];
+                if (
+                    nm === 'P'
+                    || nm === "C4'" || nm === 'C4*'
+                    || nm === "O3'" || nm === 'O3*'
+                    || nm === "C3'" || nm === 'C3*'
+                    || nm === "O5'" || nm === 'O5*'
+                ) return true;
+            }
+        }
+        return false;
+    };
+
+    const isFreeFormateIon = (r: number): boolean => {
+        let hasO1 = false;
+        let hasO2 = false;
+        let oxygenCount = 0;
+        if (!hasNonContiguousResidues) {
+            const start = resFirstAtom[r];
+            const end = r + 1 < resCount ? resFirstAtom[r + 1] : atomCount;
+            for (let i = start; i < end; i++) {
+                const nm = anTable[anCodes ? anCodes[i] : 0].toUpperCase();
+                if (nm === 'O1') hasO1 = true;
+                else if (nm === 'O2') hasO2 = true;
+                if (typeSymbol.value(i).toUpperCase() === 'O') oxygenCount++;
+            }
+        } else {
+            const gStart = resGroupOffsets![r];
+            const gEnd = resGroupOffsets![r + 1];
+            for (let g = gStart; g < gEnd; g++) {
+                const i = groupedAtoms![g];
+                const nm = anTable[anCodes ? anCodes[i] : 0].toUpperCase();
+                if (nm === 'O1') hasO1 = true;
+                else if (nm === 'O2') hasO2 = true;
+                if (typeSymbol.value(i).toUpperCase() === 'O') oxygenCount++;
+            }
+        }
+        return (hasO1 && hasO2) || oxygenCount >= 2;
+    };
+
+    let fmtBondedToNext: Set<number> | null = null;
+    const hasCovalentBondToNext = (r: number): boolean => {
+        if (bondCount <= 0) return false;
+        if (!fmtBondedToNext) {
+            fmtBondedToNext = new Set();
+            const bondA = readColumn('bond_atom_a', UNSIGNED_INT_DTYPES) as UintColumnArray | null;
+            const bondB = readColumn('bond_atom_b', UNSIGNED_INT_DTYPES) as UintColumnArray | null;
+            if (bondA && bondB && bondA.length === bondCount && bondB.length === bondCount) {
+                for (let i = 0; i < bondCount; i++) {
+                    const a = bondA[i];
+                    const b = bondB[i];
+                    if (a >= atomCount || b >= atomCount || a === b) continue;
+                    const rA = atomResOrdinal[a];
+                    const rB = atomResOrdinal[b];
+                    if (rA + 1 !== rB && rB + 1 !== rA) continue;
+                    if (isMetalElement(typeSymbol.value(a)) || isMetalElement(typeSymbol.value(b))) continue;
+                    fmtBondedToNext.add(rA < rB ? rA : rB);
+                }
+            }
+        }
+        return fmtBondedToNext.has(r);
+    };
+
+    const hasHetatm = recCol.table.includes('HETATM');
+    const recCodes = recCol.codes;
+    const recIsHetatm = new Uint8Array(recCol.table.length);
+    if (hasHetatm) {
+        for (let i = 0; i < recCol.table.length; i++) {
+            if (recCol.table[i] === 'HETATM') recIsHetatm[i] = 1;
+        }
+    }
+
     const compCodes = compIdCol.codes;
     const compTable = compIdCol.table;
     const compUpperTable = compTable.map(c => c.toUpperCase());
@@ -1197,19 +1337,29 @@ function inferResidueComponents(
     let hasCapCroOrSingleOther = false;
 
     for (let r = 0; r < resCount; r++) {
-        const cc = compCodes ? compCodes[resFirstAtom[r]] : 0;
+        const start = resFirstAtom[r];
+        const cc = compCodes ? compCodes[start] : 0;
         const compId = compTable[cc];
         const upper = compUpperTable[cc];
+        const isHet = hasHetatm && recIsHetatm[recCodes ? recCodes[start] : 0] === 1;
         let mt = compCodeToMolType[cc];
         if (mt === -1) {
             mt = getMoleculeType(componentBuilder.add(compId, compStartAtRes[r]).type, compId);
-            if (mt === MOL_OTHER && !KNOWN_COFACTOR_NAMES.has(upper)) {
-                if (AMBER_CHARMM_DNA_NAMES.has(upper) || hasDeoxyriboseBackbone(r)) {
+            if (mt === MOL_OTHER && !KNOWN_COFACTOR_NAMES.has(upper) && !AMBER_CHARMM_DNA_NAMES.has(upper)) {
+                if (hasDeoxyriboseBackbone(r)) {
                     mt = MOL_DNA;
                     promotedDnaComps.add(compId);
                 }
             }
             compCodeToMolType[cc] = mt;
+        }
+        if (mt === MOL_OTHER && AMBER_CHARMM_DNA_NAMES.has(upper) && !KNOWN_COFACTOR_NAMES.has(upper)) {
+            if (!isHet && hasDeoxyNucleicBackbone(r)) {
+                mt = MOL_DNA;
+                promotedDnaComps.add(compId);
+            }
+        } else if (isNucleic(mt) && AMBER_CHARMM_RNA_NAMES.has(upper) && !hasAnyNucleicBackboneAtom(r)) {
+            mt = resAtomCount(r) === 1 && upper === 'RU' ? MOL_ION : MOL_OTHER;
         }
 
         if (compNeedsSizeCheck[cc] === 1) {
@@ -1241,12 +1391,8 @@ function inferResidueComponents(
 
         resMolTypes[r] = mt;
         if (KNOWN_COFACTOR_NAMES.has(upper) && !PolymerNames.has(upper)) hasAnyKnownCofactor = true;
-        if (
-            isNucleic(mt)
-            && !PolymerNames.has(upper)
-            && !AMBER_CHARMM_DNA_NAMES.has(upper)
-            && !AMBER_CHARMM_RNA_NAMES.has(upper)
-        ) {
+        const isAmberNucleic = !isHet && (AMBER_CHARMM_DNA_NAMES.has(upper) || AMBER_CHARMM_RNA_NAMES.has(upper));
+        if (isNucleic(mt) && !PolymerNames.has(upper) && !isAmberNucleic) {
             hasDemotableNucleic = true;
         }
         if (isProtein(mt)) hasAnyProtein = true;
@@ -1287,14 +1433,6 @@ function inferResidueComponents(
         }
     }
 
-    const hasHetatm = recCol.table.includes('HETATM');
-    const recCodes = recCol.codes;
-    const recIsHetatm = new Uint8Array(recCol.table.length);
-    if (hasHetatm) {
-        for (let i = 0; i < recCol.table.length; i++) {
-            if (recCol.table[i] === 'HETATM') recIsHetatm[i] = 1;
-        }
-    }
     const chCodes = chainCol.codes;
     const chCanon = chainCol.canon;
     const getCh = chCodes ? (chCanon ? (i: number) => chCanon[chCodes[i]] : (i: number) => chCodes[i]) : () => 0;
@@ -1327,8 +1465,7 @@ function inferResidueComponents(
             const isHet = hasHetatm && recIsHetatm[recCodes ? recCodes[start] : 0] === 1;
             if (
                 PolymerNames.has(upper)
-                || AMBER_CHARMM_DNA_NAMES.has(upper)
-                || AMBER_CHARMM_RNA_NAMES.has(upper)
+                || (!isHet && (AMBER_CHARMM_DNA_NAMES.has(upper) || AMBER_CHARMM_RNA_NAMES.has(upper)))
                 || (hasHetatm && !isHet && !KNOWN_COFACTOR_NAMES.has(upper))
             ) {
                 keptNucleic[r] = 1;
@@ -1428,6 +1565,7 @@ function inferResidueComponents(
     // 4. Promote adjacent protein terminal caps (N-term ACE/FOR/FMT, C-term NH2/NME/NMA/CT3), flanked CRO, and flanked 1-atom CA/P CG residues.
     if (hasCapCroOrSingleOther) {
         const origMolTypes = resMolTypes.slice();
+        const unpromotedCapComps = new Set<string>();
         for (let r = 0; r < resCount; r++) {
             const start = resFirstAtom[r];
             const cc = compCodes ? compCodes[start] : 0;
@@ -1446,27 +1584,31 @@ function inferResidueComponents(
                     const nextStart = resFirstAtom[r + 1];
                     if (isProtein(origMolTypes[r + 1]) && getCh(nextStart) === ch) {
                         const nextSq = seqArr ? seqArr[nextStart] : seqScalar;
+                        const nCapSeqOk = nextSq - sq === 0 || nextSq - sq === 1 || (sq === 99999 && nextSq === 0);
                         if (upper === 'FMT') {
-                            promote = sq === nextSq - 1 || (sq === 0 && Math.abs(sq - nextSq) <= 1);
+                            const isHet = hasHetatm && recIsHetatm[recCodes ? recCodes[start] : 0] === 1;
+                            promote = nCapSeqOk && !isFreeFormateIon(r) && (!isHet || hasCovalentBondToNext(r));
                         } else {
-                            promote = Math.abs(sq - nextSq) <= 1;
+                            promote = nCapSeqOk;
                         }
                     }
                 } else if (isCCap && r > 0) {
                     const prevStart = resFirstAtom[r - 1];
                     if (isProtein(origMolTypes[r - 1]) && getCh(prevStart) === ch) {
                         const prevSq = seqArr ? seqArr[prevStart] : seqScalar;
-                        promote = Math.abs(sq - prevSq) <= 1;
+                        promote = sq - prevSq === 0 || sq - prevSq === 1 || (prevSq === 99999 && sq === 0);
                     }
                 }
                 if (promote) {
                     resMolTypes[r] = MOL_PROTEIN;
                     // CommonProteinCaps (ACE, NH2, NME, FOR, FMT) stay 'non-polymer' in chem_comp so
                     // Mol* derives 'polypeptide(L)' from the first amino acid while grouping them in the polymer entity.
-                    // For CT3, skip global chem_comp promotion if a larger (> 6 atom) CT3 saccharide also exists.
+                    // For CT3 and NMA, skip global chem_comp promotion if any non-promoted occurrence also exists.
                     if (!CommonProteinCaps.has(upper) && !(isSmallCt3 && largeCt3CompIds.has(compId))) {
                         promotedProteinComps.add(compId);
                     }
+                } else if (upper === 'NMA' || upper === 'CT3') {
+                    unpromotedCapComps.add(compId);
                 }
                 continue;
             }
@@ -1536,6 +1678,7 @@ function inferResidueComponents(
                 }
             }
         }
+        for (const cid of unpromotedCapComps) promotedProteinComps.delete(cid);
     }
 
     for (const compId of genuinePolymerComps) demotedNonPolymers.delete(compId);
@@ -2106,6 +2249,7 @@ export async function trajectoryFromColumnarTopology(bytes: Uint8Array, ctx: Run
     );
     const { resMolTypes, chemCompTable, waterCompIds, nonWaterCompIds, ionCompIds } = inferResidueComponents(
         atomCount, segmentation, atomNameCol, compIdCol, chainCol, seqCol, insCol, recCol,
+        type_symbol, header.bond_count, readColumn,
     );
     const { entityBuilder, auth_asym_id, label_asym_id, label_seq_id, label_entity_id } = assignChainsAndEntities(
         atomCount, segmentation.atomResOrdinal, segmentation.resFirstAtom, resMolTypes,

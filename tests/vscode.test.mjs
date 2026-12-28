@@ -37,7 +37,7 @@ import {
     sizeOfInts,
 } from '../vscode/src/streamers.ts';
 import { compileGromacsTop } from '../vscode/src/top.ts';
-import { loadGromacsTpr } from '../vscode/src/topologies.ts';
+import { loadGromacsTpr, PYTHON_TPR_SNIPPET } from '../vscode/src/topologies.ts';
 import { StreamerWorkerPool } from '../vscode/src/worker-client.ts';
 
 installDomStub();
@@ -1806,5 +1806,253 @@ test('StreamerWorkerPool.open() rejects cleanly after dispose() without invoking
         await rm(tmp, { recursive: true, force: true });
     }
 });
+
+test('GROMACS .top and .tpr helpers guard HMR-depleted heavy atoms, CHARMM OH2, Tungsten W, and Scandium SC1', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'anymol-top-hmr-'));
+    try {
+        const topPath = join(tmp, 'hmr_and_metals.top');
+        await writeFile(topPath, [
+            '[ atomtypes ]',
+            'N_HMR2   11.991  0.0  A  0.32  0.71',
+            'N_HMR4   10.983  0.0  A  0.32  0.71',
+            'C_HMR2   11.003  0.0  A  0.34  0.36',
+            'C_HMR4    8.987  0.0  A  0.34  0.36',
+            'O_HMR3   13.983  0.0  A  0.30  0.88',
+            'OW_HMR3  11.967  0.0  A  0.31  0.65',
+            'S_HMR2   31.052  0.0  A  0.35  1.05',
+            'P_HMR4   28.000  0.0  A  0.37  0.84',
+            'B_REAL   10.810  0.0  A  0.34  0.30',
+            'BE_REAL   9.0122 0.0  A  0.30  0.20',
+            'SI_REAL  28.085  0.0  A  0.38  0.50',
+            'CL_REAL  35.450  0.0  A  0.44  0.42',
+            'CA_REAL  40.078  0.0  A  0.34  0.40',
+            'NA_REAL  22.990  0.0  A  0.24  0.19',
+            'W_MET   183.840  0.0  A  0.30  0.50',
+            'SC_MET   44.956  0.0  A  0.30  0.50',
+            'SC3      44.956  0.0  A  0.30  0.50',
+            'P4       72.000  0.0  A  0.47  5.00',
+            'SC4      45.000  0.0  A  0.43  2.60',
+            '[ moleculetype ]',
+            'HmrAndMetals 1',
+            '[ atoms ]',
+            ' 1 N_HMR2   1 ALA  N    1 0.0',
+            ' 2 C_HMR2   1 ALA  CA   1 0.0',
+            ' 3 C_HMR4   1 ALA  CB   1 0.0',
+            ' 4 N_HMR4   2 ALA  N    2 0.0',
+            ' 5 C_HMR4   2 ALA  CA   2 0.0',
+            ' 6 O_HMR3   3 SER  OG   3 0.0',
+            ' 7 OW_HMR3  4 TIP3 OH2  4 0.0',
+            ' 8 S_HMR2   5 CYS  SG   5 0.0',
+            ' 9 P_HMR4   6 LIG  P1   6 0.0',
+            '10 B_REAL   7 LIG  B    7 0.0',
+            '11 BE_REAL  7 LIG  BE   7 0.0',
+            '12 SI_REAL  7 LIG  SI1  7 0.0',
+            '13 CL_REAL  8 CL   CL   8 0.0',
+            '14 CA_REAL  9 CA   CA   9 0.0',
+            '15 NA_REAL 10 NA   NA  10 0.0',
+            '16 W_MET   11 W    W   11 0.0',
+            '17 W_MET   12 PW   W   12 0.0',
+            '18 SC_MET  13 SC   SC1 13 0.0',
+            '19 SC3     14 LIG  SC1 14 0.0',
+            '20 P4      15 W    W   15 0.0',
+            '21 P4      16 LEU  SC1 16 0.0',
+            '22 SC4     17 PHE  SC1 17 0.0',
+            '23 SC4     18 CGM  SC1 18 0.0',
+            '[ system ]',
+            'HMR and Metals',
+            '[ molecules ]',
+            'HmrAndMetals 1',
+        ].join('\n'));
+
+        const compiled = await compileGromacsTop(topPath);
+        assert.equal(compiled.atomCount, 23);
+        const model = (await trajectoryFromColumnarTopology(compiled.data, syncCtx)).representative;
+        const srcIdx = model.atomicHierarchy.atomSourceIndex;
+        const elems = new Array(23);
+        for (let i = 0; i < model.atomicHierarchy.atoms._rowCount; i++) {
+            elems[srcIdx.value(i)] = model.atomicHierarchy.atoms.type_symbol.value(i);
+        }
+        assert.deepEqual(elems, [
+            'N',  // 1: ALA.N 11.991
+            'C',  // 2: ALA.CA 11.003
+            'C',  // 3: ALA.CB 8.987
+            'N',  // 4: ALA.N 10.983
+            'C',  // 5: ALA.CA 8.987
+            'O',  // 6: SER.OG 13.983
+            'O',  // 7: TIP3.OH2 11.967
+            'S',  // 8: CYS.SG 31.052
+            'P',  // 9: LIG.P1 28.000
+            'B',  // 10: real B 10.810
+            'BE', // 11: real BE 9.0122
+            'SI', // 12: real SI1 28.085
+            'CL', // 13: real CL 35.450
+            'CA', // 14: real CA 40.078
+            'NA', // 15: real NA 22.990
+            'W',  // 16: Tungsten W 183.84 in res W
+            'W',  // 17: Tungsten W 183.84 in res PW
+            'SC', // 18: Scandium SC1 44.956 in res SC
+            'SC', // 19: Scandium SC1 44.956 with type SC3 in res LIG
+            'X',  // 20: Martini W 72.0 in res W
+            'X',  // 21: Martini LEU.SC1 72.0
+            'X',  // 22: Martini PHE.SC1 45.0
+            'X',  // 23: Martini CGM.SC1 45.0 with type SC4
+        ]);
+
+        // Also verify PYTHON_TPR_SNIPPET's _elem_from_mass_guarded helper matches identically.
+        const venvPy = process.platform === 'win32'
+            ? join(repoRoot, '.venv', 'Scripts', 'python.exe')
+            : join(repoRoot, '.venv', 'bin', 'python');
+        const pyCandidates = [venvPy, 'python3', 'python'];
+        let pyNumpy = null;
+        for (const cmd of pyCandidates) {
+            if (cmd === venvPy && !existsSync(cmd)) continue;
+            try {
+                execFileSync(cmd, ['-c', 'import numpy'], { stdio: 'ignore' });
+                pyNumpy = cmd;
+                break;
+            } catch {
+                // Try next candidate.
+            }
+        }
+        if (pyNumpy) {
+            const helperCode = PYTHON_TPR_SNIPPET.split('raw_chains = None')[0];
+            const probeScript = `${helperCode}
+cases = [
+    ('N',   'ALA',  'N_HMR2',  11.991, 'N'),
+    ('N',   'ALA',  'N_HMR4',  10.983, 'N'),
+    ('CA',  'ALA',  'C_HMR2',  11.003, 'C'),
+    ('CA',  'ALA',  'C_HMR4',   8.987, 'C'),
+    ('CB',  'ALA',  'C_HMR4',   8.987, 'C'),
+    ('OG',  'SER',  'O_HMR3',  13.983, 'O'),
+    ('OH2', 'TIP3', 'OW_HMR3', 11.967, 'O'),
+    ('SG',  'CYS',  'S_HMR2',  31.052, 'S'),
+    ('P1',  'LIG',  'P_HMR4',  28.000, 'P'),
+    ('B',   'LIG',  'B_REAL',  10.810, 'B'),
+    ('BE',  'LIG',  'BE_REAL',  9.0122,'BE'),
+    ('SI1', 'LIG',  'SI_REAL', 28.085, 'SI'),
+    ('CL',  'CL',   'CL_REAL', 35.450, 'CL'),
+    ('CA',  'CA',   'CA_REAL', 40.078, 'CA'),
+    ('NA',  'NA',   'NA_REAL', 22.990, 'NA'),
+    ('W',   'W',    'W_MET',  183.840, 'W'),
+    ('W',   'PW',   'W_MET',  183.840, 'W'),
+    ('SC1', 'SC',   'SC_MET',  44.956, 'SC'),
+    ('SC1', 'LIG',  'SC3',     44.956, 'SC'),
+    ('W',   'W',    'P4',      72.000, 'X'),
+    ('W',   'W',    'P4',       0.000, 'X'),
+    ('SC1', 'LEU',  'P4',      72.000, 'X'),
+    ('SC1', 'PHE',  'SC4',     45.000, 'X'),
+    ('SC1', 'CGM',  'SC4',     45.000, 'X'),
+]
+out = [[nm, res, m, _elem_from_mass_guarded(nm, res, tp, m), exp] for nm, res, tp, m, exp in cases]
+print(json.dumps(out))
+`;
+            const raw = execFileSync(pyNumpy, ['-c', probeScript, 'dummy.tpr', '--no-coords'], { encoding: 'utf8' });
+            for (const [nm, res, mass, got, expected] of JSON.parse(raw)) {
+                assert.equal(got, expected, `TPR helper mismatch for ${res}.${nm} (mass=${mass})`);
+            }
+        }
+    } finally {
+        await rm(tmp, { recursive: true, force: true });
+    }
+});
+
+test('GROMACS .top does not split 1-atom RU ions or free ADE nucleobase solutes into per-copy polymer chains', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'anymol-top-poly-'));
+    try {
+        const topPath = join(tmp, 'ru_ade.top');
+        await writeFile(topPath, [
+            '[ atomtypes ]',
+            'RU_AT   101.07  0.0  A  0.30  0.50',
+            'C_AT     12.011 0.0  A  0.34  0.36',
+            'N_AT     14.007 0.0  A  0.32  0.71',
+            'O_AT     15.999 0.0  A  0.30  0.88',
+            'P_AT     30.974 0.0  A  0.37  0.84',
+            '[ moleculetype ]',
+            'Peptide 3',
+            '[ atoms ]',
+            '1 N_AT 1 ALA N  1 -0.4',
+            '2 C_AT 1 ALA CA 1  0.1',
+            '3 C_AT 1 ALA C  1  0.3',
+            '4 N_AT 2 GLY N  2 -0.4',
+            '5 C_AT 2 GLY CA 2  0.4',
+            '[ bonds ]',
+            '1 2 1',
+            '2 3 1',
+            '3 4 1',
+            '4 5 1',
+            '[ moleculetype ]',
+            'RnaStrand 3',
+            '[ atoms ]',
+            "1 C_AT 1 ADE C4' 1 0.0",
+            "2 O_AT 1 ADE O3' 1 0.0",
+            "3 O_AT 1 ADE O2' 1 0.0",
+            '4 N_AT 1 ADE N9  1 0.0',
+            '5 P_AT 2 URA P   2 0.0',
+            "6 C_AT 2 URA C4' 2 0.0",
+            "7 O_AT 2 URA O3' 2 0.0",
+            "8 O_AT 2 URA O2' 2 0.0",
+            '[ bonds ]',
+            '1 2 1',
+            '1 3 1',
+            '1 4 1',
+            '2 5 1',
+            '5 6 1',
+            '6 7 1',
+            '6 8 1',
+            '[ moleculetype ]',
+            'RU 1',
+            '[ atoms ]',
+            '1 RU_AT 1 RU RU 1 3.0',
+            '[ moleculetype ]',
+            'ADE 1',
+            '[ atoms ]',
+            '1 N_AT 1 ADE N9 1 0.0',
+            '2 C_AT 1 ADE C8 1 0.0',
+            '3 N_AT 1 ADE N7 1 0.0',
+            '4 C_AT 1 ADE C5 1 0.0',
+            '5 C_AT 1 ADE C6 1 0.0',
+            '[ bonds ]',
+            '1 2 1',
+            '2 3 1',
+            '3 4 1',
+            '4 5 1',
+            '[ system ]',
+            'Polymer plus RU ions and free ADE',
+            '[ molecules ]',
+            'Peptide   1',
+            'RnaStrand 1',
+            'RU        5',
+            'ADE       3',
+        ].join('\n'));
+
+        const compiled = await compileGromacsTop(topPath);
+        assert.equal(compiled.atomCount, 5 + 8 + 5 + 15);
+        const header = decodeAmtpHeader(compiled.data);
+        // Only Peptide ('A') and RnaStrand ('B') get polymer chain IDs; RU 5 and free ADE 3 share '' (non-polymer).
+        assert.deepEqual(header.strings.chain_ids, ['', 'A', 'B']);
+
+        const model = (await trajectoryFromColumnarTopology(compiled.data, syncCtx)).representative;
+        const polymerChains = [];
+        for (let c = 0; c < model.atomicHierarchy.chains._rowCount; c++) {
+            const eIdx = model.entities.getEntityIndex(model.atomicHierarchy.chains.label_entity_id.value(c));
+            if (model.entities.data.type.value(eIdx) === 'polymer') {
+                polymerChains.push(model.atomicHierarchy.chains.auth_asym_id.value(c));
+            }
+        }
+        assert.deepEqual(polymerChains, ['A', 'B']);
+        // Verify all 5 RU atoms resolved to element 'RU' and are non-polymer.
+        let ruCount = 0;
+        for (let i = 0; i < model.atomicHierarchy.atoms._rowCount; i++) {
+            if (model.atomicHierarchy.atoms.label_comp_id.value(i) === 'RU') {
+                assert.equal(model.atomicHierarchy.atoms.type_symbol.value(i), 'RU');
+                ruCount++;
+            }
+        }
+        assert.equal(ruCount, 5);
+    } finally {
+        await rm(tmp, { recursive: true, force: true });
+    }
+});
+
 
 

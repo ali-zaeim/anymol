@@ -1,5 +1,5 @@
 {
- "source": "Mol* 5.13.1, MIT license; regenerate with node js/tools/molstar-names.mjs",
+ "source": "Mol* 5.14.0, MIT license; regenerate with node js/tools/molstar-names.mjs",
  "formats": {
   "structure": [
    "bcif",

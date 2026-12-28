@@ -13,7 +13,7 @@ const execFileAsync = promisify(execFile);
 const MAX_TPR_STDOUT_BYTES = 0x7fff0000;
 const MAX_TPR_STDERR_BYTES = 8192;
 
-const PYTHON_TPR_SNIPPET = `
+export const PYTHON_TPR_SNIPPET = `
 import json, os, re, struct, sys
 cwd = os.path.abspath(os.getcwd())
 sys.path[:] = [p for p in sys.path if p not in ('', '.') and os.path.abspath(p) != cwd]
@@ -57,16 +57,41 @@ _MASSES = np.array([
 ], dtype=np.float64)
 _VIRTUAL = frozenset(('DUMMY', 'VS'))
 _HMR_H_RE = re.compile(r'^[0-9]*H')
+_LEADING_ALPHA_RE = re.compile(r'^[A-Z]+')
 _UNITED_C_TYPE_RE = re.compile(r'^(?:CH[0-4]R?|CS[12]|CR1|LP[23])$')
-_MARTINI_ALWAYS_NAME_RE = re.compile(r'^(?:BB|SC[0-9]+)$')
-_MARTINI_BEAD_NAME_RE = re.compile(r'^(?:BB|SC[0-9]+|R[0-9]+|GL[0-9]+|PO4|NC3|NH3|ROH|C[0-9]+[AB]|D[0-9]+[AB]|W)$')
+_MARTINI_SC_NAME_RE = re.compile(r'^SC[0-9]+$')
+_SC_ION_RES_RE = re.compile(r'^SC[0-9]*[+-][0-9]*$')
+_MARTINI_BEAD_NAME_RE = re.compile(r'^(?:BB|R[0-9]+|GL[0-9]+|PO4|NC3|NH3|ROH|C[0-9]+[AB]|D[0-9]+[AB]|W)$')
 _MARTINI_TYPE_RE = re.compile(r'^(?:[ST]?[PNCQ](?:[0-6][A-Z0-9]*|DA|A|D)|[ST]?X[1-4][A-Z0-9]*)$')
 _MARTINI_RES = frozenset((
     'CHOL', 'DPPC', 'DOPC', 'POPC', 'POPE', 'DOPE', 'POPG', 'POPS',
     'DLPC', 'DMPC', 'DSPC', 'W', 'PW',
 ))
+_STANDARD_BIO_RES = frozenset((
+    'ALA', 'ARG', 'ASN', 'ASP', 'CYS', 'GLN', 'GLU', 'GLY', 'HIS', 'ILE',
+    'LEU', 'LYS', 'MET', 'PHE', 'PRO', 'SER', 'THR', 'TRP', 'TYR', 'VAL',
+    'SEC', 'PYL', 'MSE', 'HID', 'HIE', 'HIP', 'HSD', 'HSE', 'HSP',
+    'CYX', 'CYM', 'ASH', 'GLH', 'LYN', 'ARN', 'GLUP', 'ASPP', 'LSN',
+    'SEP', 'TPO', 'PTR', 'PCA', 'HYP', 'ACE', 'NME', 'NMA', 'NH2', 'FOR', 'CT3', 'UNK', 'CRO',
+    'DA', 'DT', 'DG', 'DC', 'DI', 'DU',
+    'DA5', 'DT5', 'DG5', 'DC5', 'DI5', 'DU5', 'DA3', 'DT3', 'DG3', 'DC3', 'DI3', 'DU3',
+    'DADE', 'DTHY', 'DGUA', 'DCYT',
+    'A', 'U', 'G', 'C', 'I', 'T', 'N', 'DN',
+    'RA', 'RU', 'RG', 'RC', 'RI',
+    'RA5', 'RU5', 'RG5', 'RC5', 'RI5', 'RA3', 'RU3', 'RG3', 'RC3', 'RI3',
+    'A5', 'U5', 'G5', 'C5', 'A3', 'U3', 'G3', 'C3',
+    'ADE', 'URA', 'GUA', 'CYT', 'THY',
+))
+_MARTINI_SC_RES = _MARTINI_RES | _STANDARD_BIO_RES
+_HMR_TWO_LETTER_SYMBOLS = frozenset((
+    'CA', 'CL', 'CO', 'CR', 'CS', 'CU', 'CD', 'CE',
+    'NA', 'NI', 'NB', 'ND', 'NE',
+    'OS',
+    'SE', 'SI', 'SR', 'SN', 'SB', 'SC',
+    'PB', 'PD', 'PT', 'PR', 'PM', 'PO', 'PU', 'PA',
+))
 _WATER_RES = frozenset((
-    'SOL', 'WAT', 'HOH', 'TIP3', 'TIP3P', 'SPC', 'SPCE',
+    'SOL', 'WAT', 'HOH', 'H2O', 'DOD', 'TIP', 'TIP3', 'TIP3P', 'SPC', 'SPCE',
     'TIP4', 'TIP4P', 'TIP4PEW', 'OPC', 'TIP5', 'TIP5P',
 ))
 
@@ -95,20 +120,38 @@ def _elem_from_mass(m):
     return _ELEMS[z] if diffs[z - 1] <= tol else ''
 
 def _elem_from_mass_guarded(nm, res, atype, m):
-    if not np.isfinite(m) or m <= 0.0:
+    if not np.isfinite(m) or m < 0.0:
         return ''
     nm_u = nm.replace('\\x00', '').strip().upper()
     res_u = res.replace('\\x00', '').strip().upper()
     type_u = atype.replace('\\x00', '').strip().upper()
-    is_martini_mass = (
+    has_pos_mass = m > 0.0
+    is_martini_mass = has_pos_mass and (
         abs(m - 45.0) < 0.03
         or abs(m - 36.0) < 0.1
         or abs(m - 54.0) < 0.1
         or abs(m - 72.0) < 0.1
     )
+    is_martini_water = (
+        nm_u == 'W'
+        and res_u in ('W', 'PW')
+        and (not has_pos_mass or 32.0 <= m <= 78.0)
+    )
+    is_martini_sc = (
+        bool(_MARTINI_SC_NAME_RE.match(nm_u))
+        and res_u != 'SC'
+        and not _SC_ION_RES_RE.match(res_u)
+        and not (has_pos_mass and abs(m - 44.956) < 0.025)
+        and (not has_pos_mass or 32.0 <= m <= 78.0)
+        and (
+            res_u in _MARTINI_SC_RES
+            or bool(type_u and _MARTINI_TYPE_RE.match(type_u))
+        )
+    )
     if (
-        _MARTINI_ALWAYS_NAME_RE.match(nm_u)
-        or (nm_u == 'W' and res_u in ('W', 'PW'))
+        nm_u == 'BB'
+        or is_martini_water
+        or is_martini_sc
         or (is_martini_mass and (
             bool(_MARTINI_BEAD_NAME_RE.match(nm_u))
             or res_u in _MARTINI_RES
@@ -116,14 +159,8 @@ def _elem_from_mass_guarded(nm, res, atype, m):
         ))
     ):
         return 'X'
-    if (
-        _HMR_H_RE.match(nm_u)
-        and not (nm_u == 'HE' and res_u in ('HE', 'HEL') and abs(m - 4.0026) < 0.01)
-        and m <= 4.5
-    ):
-        return 'H'
-    if nm_u == 'OW' and (not res_u or res_u in _WATER_RES) and 8.0 <= m <= 16.5:
-        return 'O'
+    if not has_pos_mass:
+        return ''
     if (
         (type_u and _UNITED_C_TYPE_RE.match(type_u) and 12.0 <= m <= 16.5)
         or (nm_u.startswith('C') and (
@@ -133,6 +170,32 @@ def _elem_from_mass_guarded(nm, res, atype, m):
         ))
     ):
         return 'C'
+    if (
+        _HMR_H_RE.match(nm_u)
+        and not (nm_u == 'HE' and res_u in ('HE', 'HEL') and abs(m - 4.0026) < 0.01)
+        and m <= 4.5
+    ):
+        return 'H'
+    if (
+        (nm_u in ('OW', 'OH2') or (nm_u == 'O' and res_u in _WATER_RES))
+        and 8.0 <= m <= 16.5
+    ):
+        return 'O'
+    alpha_m = _LEADING_ALPHA_RE.match(nm_u)
+    if alpha_m:
+        alpha_prefix = alpha_m.group(0)
+        if alpha_prefix not in _HMR_TWO_LETTER_SYMBOLS or res_u in _STANDARD_BIO_RES:
+            first = alpha_prefix[0]
+            if first == 'C' and 8.5 <= m <= 12.5:
+                return 'C'
+            if first == 'N' and 10.5 <= m <= 14.5:
+                return 'N'
+            if first == 'O' and 11.5 <= m <= 16.5:
+                return 'O'
+            if first == 'S' and 28.0 <= m <= 32.5:
+                return 'S'
+            if first == 'P' and 27.0 <= m <= 31.5:
+                return 'P'
     return _elem_from_mass(m)
 
 def _resolve_elements(n, names, raw_elems, masses, resnames=None, raw_types=None):

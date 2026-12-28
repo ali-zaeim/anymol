@@ -1,7 +1,7 @@
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
-import { glslMinifyPlugin, lightweightMarkdownPlugin } from './esbuild-plugins.mjs';
+import { lightweightMarkdownPlugin } from './esbuild-plugins.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '../..');
@@ -51,7 +51,6 @@ const buildOptions = {
     platform: 'browser',
     logLevel: 'info',
     plugins: [
-        glslMinifyPlugin(),
         lightweightMarkdownPlugin(),
     ],
 };

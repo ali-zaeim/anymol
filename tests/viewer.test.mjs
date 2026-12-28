@@ -1,5 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { compileMolstar, deferred, installDomStub, modelFixture } from './helpers.mjs';
 
 installDomStub();
@@ -9,9 +13,16 @@ const {
     getStructureSource,
     getTrajectorySource,
     loadSource,
+    loadTrajectoryStructure,
+    CoordinateBackend,
     CoordinateFrames,
+    decodeCoordinates,
+    parseXtcCell,
+    cellFromParams,
     packTopology,
     TOPOLOGY_FORMAT,
+    Model,
+    ModelSymmetry,
     PluginContext,
     DefaultPluginSpec,
     StateTransforms,
@@ -23,8 +34,12 @@ const {
 } = await compileMolstar(`
     export { bindModelViewer } from './molstar.ts';
     export { getStructureSource, getTrajectorySource, loadSource } from './viewer/sources.ts';
+    export { loadTrajectoryStructure } from './playback/coordinate-model.ts';
+    export { CoordinateBackend } from './playback/backends.ts';
     export { CoordinateFrames } from './playback/trajectory.ts';
-    export { packTopology, TOPOLOGY_FORMAT } from './codec.ts';
+    export { decodeCoordinates, parseXtcCell, cellFromParams, packTopology, TOPOLOGY_FORMAT } from './codec.ts';
+    export { Model } from 'molstar/lib/mol-model/structure';
+    export { ModelSymmetry } from 'molstar/lib/mol-model-formats/structure/property/symmetry';
     export { PluginContext } from 'molstar/lib/mol-plugin/context';
     export { DefaultPluginSpec } from 'molstar/lib/mol-plugin/spec';
     export { StateTransforms } from 'molstar/lib/mol-plugin-state/transforms';
@@ -991,4 +1006,201 @@ test('setAppearance({ showPanels: true }) while createPlugin is pending applies 
         { showControls: true },
         { showControls: false },
     ]);
+});
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+function findPythonWithMdaTests() {
+    const venvPy = process.platform === 'win32'
+        ? join(repoRoot, '.venv', 'Scripts', 'python.exe')
+        : join(repoRoot, '.venv', 'bin', 'python');
+    for (const cmd of [venvPy, 'python3', 'python']) {
+        if (cmd === venvPy && !existsSync(cmd)) continue;
+        try {
+            execFileSync(cmd, ['-c', 'import MDAnalysisTests.datafiles'], { stdio: 'ignore' });
+            return cmd;
+        } catch {
+            // Try next candidate.
+        }
+    }
+    return null;
+}
+
+function buildXtcWithBox(coordsNm, boxNm) {
+    const raw = buildXtc(coordsNm);
+    const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    for (let i = 0; i < 9; i++) dv.setFloat32(16 + i * 4, boxNm[i], false);
+    return raw;
+}
+
+function splitFirstTwoXtcFrames(buf) {
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const frameLenAt = off => {
+        const magic = dv.getInt32(off, false);
+        const natoms = dv.getInt32(off + 4, false);
+        if (natoms <= 9) return 56 + natoms * 12;
+        const hdrBytes = magic === 2023 ? 96 : 92;
+        const bytecnt = magic === 2023 ? Number(dv.getBigUint64(off + 88, false)) : dv.getUint32(off + 88, false);
+        return hdrBytes + ((bytecnt + 3) & ~3);
+    };
+    const len0 = frameLenAt(0);
+    const len1 = frameLenAt(len0);
+    return [buf.subarray(0, len0), buf.subarray(len0, len0 + len1)];
+}
+
+test('loadTrajectoryStructure creates ModelUnitcell3D and updates triclinic ModelSymmetry & Model.getCenter across F0->F1', async t => {
+    const RAD_TO_DEG = 180 / Math.PI;
+    const assertTriclinicCell = (cell, expectedLen, label) => {
+        assert.ok(cell, `${label}: cell exists`);
+        for (let i = 0; i < 3; i++) {
+            assert.ok(Math.abs(cell.size[i] - expectedLen) < 1e-2, `${label}: axis ${i} (${cell.size[i]} vs ${expectedLen})`);
+        }
+        assert.ok(Math.abs(cell.anglesInRadians[0] * RAD_TO_DEG - 60) < 1e-2, `${label}: alpha`);
+        assert.ok(Math.abs(cell.anglesInRadians[1] * RAD_TO_DEG - 60) < 1e-2, `${label}: beta`);
+        assert.ok(Math.abs(cell.anglesInRadians[2] * RAD_TO_DEG - 90) < 1e-2, `${label}: gamma`);
+    };
+
+    // 1. Always-on synthetic PSF + triclinic XTC test (verifies unitcell, symmetry update, center update, and preserved IndexPairBonds).
+    {
+        const plugin = new PluginContext(DefaultPluginSpec());
+        await plugin.init();
+        t.after(() => plugin.dispose());
+
+        const f0Xtc = buildXtcWithBox(
+            [[0.1, 0.2, 0.3], [0.2, 0.2, 0.3], [0.3, 0.3, 0.3]],
+            [8.0017004, 0, 0, 0, 8.0017004, 0, 4.0008502, 4.0008502, 5.6580563],
+        );
+        const f1Xtc = buildXtcWithBox(
+            [[10.1, 20.2, 30.3], [10.2, 20.2, 30.3], [10.3, 20.3, 30.3]],
+            [8.0130081, 0, 0, 0, 8.0130081, 0, 4.0065041, 4.0065041, 5.6660519],
+        );
+        const frames = [f0Xtc, f1Xtc];
+
+        const coordSource = {
+            kind: 'coordinates',
+            model: { data: new TextEncoder().encode(THREE_ATOM_PSF), format: 'psf', binary: false },
+            frame_count: 2,
+            atom_count: 3,
+            frames_data: new Uint8Array(),
+            frames_url: null,
+        };
+        const backend = new CoordinateBackend({
+            plugin,
+            source: coordSource,
+            fetchFrame: async idx => decodeCoordinates({ encoding: 'xtc', atom_count: 3 }, frames[idx]),
+            onReady() {},
+            onError(err) { throw err; },
+        });
+        t.after(() => backend.dispose());
+        backend.demand(0);
+
+        const loaded = await loadTrajectoryStructure(
+            plugin,
+            { kind: 'data', data: THREE_ATOM_PSF, format: 'psf', binary: false },
+            () => 0,
+            backend,
+            { skipDefaultPreset: true },
+        );
+        assert.ok(loaded, 'synthetic PSF+XTC loaded');
+
+        const unitcellCells = () => [...plugin.state.data.cells.values()].filter(
+            c => c.transform.transformer === StateTransforms.Representation.ModelUnitcell3D,
+        );
+        const uc0 = unitcellCells();
+        assert.equal(uc0.length, 1, 'ModelUnitcell3D node created');
+        assert.equal(uc0[0].state.isHidden, true, 'ModelUnitcell3D starts hidden and toggleable');
+        assert.equal(uc0[0].status, 'ok');
+
+        const currentModel = () => plugin.managers.structure.hierarchy.current.structures[0].cell.obj.data.models[0];
+        const model0 = currentModel();
+        assertTriclinicCell(ModelSymmetry.Provider.get(model0)?.spacegroup.cell, 80.017, 'synthetic F0');
+        const center0 = [...Model.getCenter(model0)];
+        assert.ok(Math.abs(center0[0] - 2.0) < 1e-3 && Math.abs(center0[1] - 2.5) < 1e-3 && Math.abs(center0[2] - 3.0) < 1e-3);
+
+        // Advance to frame 1.
+        backend.demand(1);
+        await new Promise(resolve => setTimeout(resolve, 10));
+        const commit1 = backend.prepare(1);
+        assert.ok(commit1, 'frame 1 ready to commit');
+        assert.equal(await commit1(), true);
+
+        const model1 = currentModel();
+        assertTriclinicCell(ModelSymmetry.Provider.get(model1)?.spacegroup.cell, 80.1301, 'synthetic F1');
+        assertTriclinicCell(unitcellCells()[0].obj.data.sourceData.cell, 80.1301, 'synthetic ModelUnitcell3D F1');
+        const center1 = [...Model.getCenter(model1)];
+        assert.ok(Math.abs(center1[0] - center0[0]) > 50, `Model.getCenter must update across F0->F1 (${center0} -> ${center1})`);
+        assert.ok(Math.abs(center1[0] - 102.0) < 1e-2 && Math.abs(center1[1] - 202.5) < 1e-2 && Math.abs(center1[2] - 303.0) < 1e-2);
+    }
+
+    // 2. Real GRO+XTC (MDAnalysisTests.datafiles) when available.
+    const py = findPythonWithMdaTests();
+    if (!py) return;
+    const [groPath, xtcPath] = execFileSync(
+        py,
+        ['-c', 'from MDAnalysisTests import datafiles as df; print(df.GRO); print(df.XTC)'],
+        { encoding: 'utf8' },
+    ).trim().split(/\r?\n/);
+
+    const groText = readFileSync(groPath, 'utf8');
+    const xtcBuf = readFileSync(xtcPath);
+    const [rawF0, rawF1] = splitFirstTwoXtcFrames(new Uint8Array(xtcBuf.buffer, xtcBuf.byteOffset, xtcBuf.byteLength));
+    const natoms = new DataView(rawF0.buffer, rawF0.byteOffset, rawF0.byteLength).getInt32(4, false);
+    const realFrames = [rawF0, rawF1];
+
+    const plugin = new PluginContext(DefaultPluginSpec());
+    await plugin.init();
+    t.after(() => plugin.dispose());
+
+    const coordSource = {
+        kind: 'coordinates',
+        model: { data: new TextEncoder().encode(groText), format: 'gro', binary: false },
+        frame_count: 2,
+        atom_count: natoms,
+        frames_data: new Uint8Array(),
+        frames_url: null,
+    };
+    const backend = new CoordinateBackend({
+        plugin,
+        source: coordSource,
+        fetchFrame: async idx => decodeCoordinates({ encoding: 'xtc', atom_count: natoms }, realFrames[idx]),
+        onReady() {},
+        onError(err) { throw err; },
+    });
+    t.after(() => backend.dispose());
+    backend.demand(0);
+
+    const loaded = await loadTrajectoryStructure(
+        plugin,
+        { kind: 'data', data: groText, format: 'gro', binary: false },
+        () => 0,
+        backend,
+        { skipDefaultPreset: true },
+    );
+    assert.ok(loaded, 'real GRO+XTC loaded');
+
+    const unitcellCells = () => [...plugin.state.data.cells.values()].filter(
+        c => c.transform.transformer === StateTransforms.Representation.ModelUnitcell3D,
+    );
+    assert.equal(unitcellCells().length, 1, 'GRO+XTC creates ModelUnitcell3D');
+
+    const currentModel = () => plugin.managers.structure.hierarchy.current.structures[0].cell.obj.data.models[0];
+    const model0 = currentModel();
+    assertTriclinicCell(ModelSymmetry.Provider.get(model0)?.spacegroup.cell, 80.017, 'GRO+XTC F0');
+    const center0 = [...Model.getCenter(model0)];
+
+    backend.demand(1);
+    for (let i = 0; i < 50 && !backend.frameAt(1); i++) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    const commit1 = backend.prepare(1);
+    assert.ok(commit1, 'GRO+XTC frame 1 ready');
+    assert.equal(await commit1(), true);
+
+    const model1 = currentModel();
+    assertTriclinicCell(ModelSymmetry.Provider.get(model1)?.spacegroup.cell, 80.1301, 'GRO+XTC F1');
+    assertTriclinicCell(unitcellCells()[0].obj.data.sourceData.cell, 80.1301, 'GRO+XTC ModelUnitcell3D F1');
+    const center1 = [...Model.getCenter(model1)];
+    const centerShift = Math.hypot(center1[0] - center0[0], center1[1] - center0[1], center1[2] - center0[2]);
+    assert.ok(centerShift > 1e-4, `GRO+XTC Model.getCenter updates F0->F1 (shift=${centerShift})`);
+    assert.ok(parseXtcCell(rawF0) && cellFromParams(parseXtcCell(rawF1)));
 });

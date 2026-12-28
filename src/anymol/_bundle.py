@@ -72,7 +72,7 @@ function fetchBundle(model, signal) {
     const cleanup = () => { clearTimeout(timer); model.off?.("msg:custom", onMsg); signal?.removeEventListener("abort", onAbort); };
     const finish = (fn, v) => { if (settled) return; settled = true; cleanup(); fn(v); };
     const onAbort = () => finish(reject, abortErr());
-    const timer = setTimeout(() => finish(reject, new Error("Timed out loading Anymol viewer bundle (no active Python kernel).")), 15000);
+    const timer = setTimeout(() => finish(reject, new Error("Timed out loading Anymol viewer bundle (no active Python kernel). Set ANYMOL_INLINE_ESM=1 before creating views for static HTML export.")), 15000);
     const onMsg = async (content, buffers) => {
       if (settled || received || !content || content.request_id !== request_id) return;
       if (content.type === "anymol_bundle_error") {

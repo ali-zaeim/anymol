@@ -9,13 +9,15 @@ const {
     selectionExpression, Script, Structure, StructureSelection, StructureElement, SelectionScriptError,
     applyColoring, clearColoring, addMeasurement, clearMeasurements, NoncovalentContacts, applyInteractions,
     InteractionsProvider, InteractionType, InteractionFlag, Scene, defaultSceneSnapshot,
-    nothingApplied,
+    nothingApplied, loadTrajectoryStructure, CoordinateBackend,
 } = await compileMolstar(`
     export { applyColoring, clearColoring } from './scene/coloring.ts';
     export { addMeasurement, clearMeasurements } from './scene/measurements.ts';
     export { Scene, defaultSceneSnapshot, nothingApplied } from './scene/scene.ts';
     export { NoncovalentContacts, applyInteractions } from './scene/noncovalent.ts';
     export * from './scene/representations.ts';
+    export { loadTrajectoryStructure } from './playback/coordinate-model.ts';
+    export { CoordinateBackend } from './playback/backends.ts';
     export { InteractionsProvider } from 'molstar/lib/mol-model-props/computed/interactions';
     export { InteractionType, InteractionFlag } from 'molstar/lib/mol-model-props/computed/interactions/common';
     export { selectionExpression, SelectionScriptError } from './scene/selections.ts';
@@ -794,4 +796,142 @@ test('label measurement sanitizes XSS customText when visualParams.tooltip is em
             `tooltip=${JSON.stringify(tooltip)} must not overwrite escaped fallback tooltip`,
         );
     }
+});
+
+test('coordinate trajectory on PDB with BIOMT assemblies uses expression component and survives Assembly<->Model switch', async t => {
+    const dimericPdb = [
+        'REMARK 350 BIOMOLECULE: 1',
+        'REMARK 350 APPLY THE FOLLOWING TO CHAINS: A',
+        'REMARK 350   BIOMT1   1  1.000000  0.000000  0.000000        0.00000',
+        'REMARK 350   BIOMT2   1  0.000000  1.000000  0.000000        0.00000',
+        'REMARK 350   BIOMT3   1  0.000000  0.000000  1.000000        0.00000',
+        'REMARK 350   BIOMT1   2  1.000000  0.000000  0.000000        0.00000',
+        'REMARK 350   BIOMT2   2  0.000000  1.000000  0.000000        0.00000',
+        'REMARK 350   BIOMT3   2  0.000000  0.000000  1.000000       10.00000',
+        'ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00  0.00           N',
+        'ATOM      2  CA  ALA A   1       1.450   0.000   0.000  1.00  0.00           C',
+        'ATOM      3  C   ALA A   1       2.000   1.350   0.000  1.00  0.00           C',
+        'ATOM      4  O   ALA A   1       1.300   2.350   0.000  1.00  0.00           O',
+        'ATOM      5  N   GLY A   2       3.350   1.350   0.000  1.00  0.00           N',
+        'ATOM      6  CA  GLY A   2       4.000   2.700   0.000  1.00  0.00           C',
+        'ATOM      7  C   GLY A   2       5.450   2.700   0.000  1.00  0.00           C',
+        'ATOM      8  O   GLY A   2       6.100   1.650   0.000  1.00  0.00           O',
+        'END', '',
+    ].join('\n');
+
+    const coords2Frames = new Float32Array([
+        // Frame 0 (planar X, Y, Z for 8 atoms)
+        0, 1.45, 2.0, 1.3, 3.35, 4.0, 5.45, 6.1,
+        0, 0, 1.35, 2.35, 1.35, 2.7, 2.7, 1.65,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        // Frame 1 (shifted by +1 in X)
+        1, 2.45, 3.0, 2.3, 4.35, 5.0, 6.45, 7.1,
+        0, 0, 1.35, 2.35, 1.35, 2.7, 2.7, 1.65,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+
+    const plugin = new PluginContext(DefaultPluginSpec());
+    await plugin.init();
+    t.after(() => plugin.dispose());
+
+    const coordSource = {
+        kind: 'coordinates',
+        model: { data: new TextEncoder().encode(dimericPdb), format: 'pdb', binary: false },
+        frame_count: 2,
+        atom_count: 8,
+        frames_data: new Uint8Array(coords2Frames.buffer),
+        frames_url: null,
+    };
+    const backend = new CoordinateBackend({
+        plugin,
+        source: coordSource,
+        onReady() {},
+        onError(err) { throw err; },
+    });
+    t.after(() => backend.dispose());
+    const loaded = await loadTrajectoryStructure(
+        plugin,
+        { kind: 'data', data: dimericPdb, format: 'pdb', binary: false },
+        () => 0,
+        backend,
+        { skipDefaultPreset: true },
+    );
+    assert.ok(loaded, 'BIOMT PDB coordinate trajectory loaded');
+
+    const controller = new RepresentationController(plugin);
+    await controller.sync({
+        keep_defaults: false,
+        items: [spec({ selection: [{ resid: 1 }], type: 'ball-and-stick' })],
+    });
+    const compCells = [...plugin.state.data.cells.values()].filter(
+        c => c.transform.transformer === StateTransforms.Model.StructureComponent,
+    );
+    assert.equal(compCells.length, 1);
+    assert.equal(
+        compCells[0].transform.params.type.name,
+        'expression',
+        'BIOMT coordinate trajectory must use expression component instead of hash-pinned bundle',
+    );
+    assert.equal(visuals(plugin).length, 1);
+    assert.equal(visuals(plugin)[0].obj.data.sourceData.elementCount, 8, 'assembly selects both copies of ALA 1');
+
+    // Switch StructureFromModel in place from Assembly -> Model -> Assembly.
+    const structCell = [...plugin.state.data.cells.values()].find(
+        c => c.transform.transformer === StateTransforms.Model.StructureFromModel,
+    );
+    assert.ok(structCell);
+    await plugin.build().to(structCell.transform.ref).update({ type: { name: 'model', params: {} } }).commit();
+    assert.equal(visuals(plugin).length, 1, 'representation survives Assembly -> Model switch');
+    assert.notEqual(visuals(plugin)[0].obj, StateObject.Null);
+    assert.equal(visuals(plugin)[0].obj.data.sourceData.elementCount, 4, 'model selects single copy of ALA 1');
+
+    await plugin.build().to(structCell.transform.ref).update({ type: { name: 'assembly', params: { id: '1' } } }).commit();
+    assert.equal(visuals(plugin).length, 1, 'representation survives Model -> Assembly switch');
+    assert.equal(visuals(plugin)[0].obj.data.sourceData.elementCount, 8, 'assembly restores both copies of ALA 1');
+
+    // Pure MD coordinate trajectory without BIOMT assemblies still keeps the fast bundle path.
+    const mdPlugin = new PluginContext(DefaultPluginSpec());
+    await mdPlugin.init();
+    t.after(() => mdPlugin.dispose());
+    const mdCoords = new Float32Array([
+        0, 1.45, 2.0, 3.35, 4.0, 5.45,
+        0, 0, 1.35, 1.35, 2.7, 2.7,
+        0, 0, 0, 0, 0, 0,
+    ]);
+    const mdSource = {
+        kind: 'coordinates',
+        model: { data: new TextEncoder().encode(pdb), format: 'pdb', binary: false },
+        frame_count: 1,
+        atom_count: 6,
+        frames_data: new Uint8Array(mdCoords.buffer),
+        frames_url: null,
+    };
+    const mdBackend = new CoordinateBackend({
+        plugin: mdPlugin,
+        source: mdSource,
+        onReady() {},
+        onError(err) { throw err; },
+    });
+    t.after(() => mdBackend.dispose());
+    await loadTrajectoryStructure(
+        mdPlugin,
+        { kind: 'data', data: pdb, format: 'pdb', binary: false },
+        () => 0,
+        mdBackend,
+        { skipDefaultPreset: true },
+    );
+    const mdController = new RepresentationController(mdPlugin);
+    await mdController.sync({
+        keep_defaults: false,
+        items: [spec({ selection: [{ resid: 1 }], type: 'ball-and-stick' })],
+    });
+    const mdCompCells = [...mdPlugin.state.data.cells.values()].filter(
+        c => c.transform.transformer === StateTransforms.Model.StructureComponent,
+    );
+    assert.equal(mdCompCells.length, 1);
+    assert.equal(
+        mdCompCells[0].transform.params.type.name,
+        'bundle',
+        'non-BIOMT coordinate trajectory preserves fast bundle path',
+    );
 });

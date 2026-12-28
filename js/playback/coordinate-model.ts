@@ -4,6 +4,7 @@ import { EveryLoci, Loci } from 'molstar/lib/mol-model/loci';
 import { createModels } from 'molstar/lib/mol-model-formats/structure/basic/parser';
 import { IndexPairBonds } from 'molstar/lib/mol-model-formats/structure/property/bonds/index-pair';
 import type { IndexPairsProps } from 'molstar/lib/mol-model-formats/structure/property/bonds/index-pair';
+import { ModelSymmetry } from 'molstar/lib/mol-model-formats/structure/property/symmetry';
 import { Model } from 'molstar/lib/mol-model/structure';
 import type { ElementIndex, Structure } from 'molstar/lib/mol-model/structure';
 import type { Frame } from 'molstar/lib/mol-model/structure/coordinates/coordinates';
@@ -158,6 +159,17 @@ function hasNonDegenerateCoords(
     return false;
 }
 
+function applyFrameDynamicProperties(baseModel: Model, model: Model, frame: Frame): void {
+    const baseBonds = IndexPairBonds.Provider.get(baseModel);
+    if (baseBonds) IndexPairBonds.Provider.set(model, baseBonds);
+    const baseSymmetry = ModelSymmetry.Provider.get(baseModel);
+    if (frame.cell) {
+        ModelSymmetry.Provider.set(model, ModelSymmetry.fromCell(frame.cell.size, frame.cell.anglesInRadians));
+    } else if (baseSymmetry) {
+        ModelSymmetry.Provider.set(model, baseSymmetry);
+    }
+}
+
 /**
  * Decorator matching Mol*'s ModelWithCoordinates that initializes `atomicRanges` once
  * on the first non-degenerate coordinate frame for coordinate-free topologies (AMTP/PSF/PRMTOP/TOP),
@@ -182,7 +194,12 @@ const ModelWithTrajectoryCoordinates = PluginStateTransform.BuiltIn({
             return a;
         }
         const conformation = Model.getAtomicConformationFromFrame(a.data, params.atomicCoordinateFrame);
-        const model = { ...a.data, atomicConformation: conformation };
+        const model = {
+            ...a.data,
+            atomicConformation: conformation,
+            _dynamicPropertyData: Object.create(null),
+        };
+        applyFrameDynamicProperties(a.data, model, params.atomicCoordinateFrame);
         if (a.data.atomicConformation.xyzDefined) {
             state.atomicRangesInitialized = true;
         } else if (hasNonDegenerateCoords(conformation.x, conformation.y, conformation.z, conformation.x.length)) {
@@ -209,7 +226,12 @@ const ModelWithTrajectoryCoordinates = PluginStateTransform.BuiltIn({
             state.atomicRangesInitialized = a.data.atomicConformation.xyzDefined;
         } else {
             const conformation = Model.getAtomicConformationFromFrame(b.data, newParams.atomicCoordinateFrame);
-            const model = { ...b.data, atomicConformation: conformation };
+            const model = {
+                ...b.data,
+                atomicConformation: conformation,
+                _dynamicPropertyData: Object.create(null),
+            };
+            applyFrameDynamicProperties(a.data, model, newParams.atomicCoordinateFrame);
             if (
                 !state.atomicRangesInitialized
                 && !a.data.atomicConformation.xyzDefined

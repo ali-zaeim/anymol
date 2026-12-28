@@ -15,7 +15,12 @@ import weakref
 from collections.abc import Buffer, Callable, Mapping
 from typing import TYPE_CHECKING, Any, Literal, Optional, TypedDict, Union
 
-from ._scene import clean_error_text, molstar_names, validate_non_empty_string
+from ._scene import (
+    clean_error_text,
+    molstar_names,
+    strict_bool,
+    validate_non_empty_string,
+)
 
 if TYPE_CHECKING:
     import http.server
@@ -59,7 +64,7 @@ _SENDMSG_FALLBACK_ERRNOS = frozenset(
 )
 _EXPOSE_HEADERS = (
     "X-Anymol-File, X-Anymol-Frame, X-Anymol-Error, "
-    "X-Anymol-Encoding, X-Anymol-Origin, X-Anymol-Scale"
+    "X-Anymol-Encoding, X-Anymol-Origin, X-Anymol-Scale, X-Anymol-Cell"
 )
 _CORS_HEADERS = (
     "Access-Control-Allow-Origin: *\r\n"
@@ -645,6 +650,7 @@ def _file_descriptor(
     format: str,
     binary: bool,
     data_name: str,
+    inline: bool = False,
 ) -> Union[InlineFile, ServedFile]:
     if path is None:
         return {
@@ -652,6 +658,8 @@ def _file_descriptor(
             "format": format,
             "binary": binary,
         }
+    if inline:
+        return _inline_from_path(path, format, binary)
     try:
         url = serve_file(path)
     except OSError:
@@ -678,8 +686,10 @@ def build_source_with_streamer(
     trajectory: Any = None,
     trajectory_content: Any = None,
     trajectory_format: Optional[str] = None,
+    preload: bool = False,
     open_streamer: Optional[Callable[[pathlib.Path, str], Any]] = None,
 ) -> tuple[Source, Any]:
+    strict_bool(preload, "preload")
     primary_count = sum(item is not None for item in (topology, content, pdb_id))
     if primary_count > 1:
         raise ValueError("Provide at most one of `topology`, `content`, or `pdb_id`.")
@@ -687,22 +697,25 @@ def build_source_with_streamer(
         raise ValueError("Provide at most one of `trajectory` or `trajectory_content`.")
 
     has_trajectory = trajectory is not None or trajectory_content is not None
-    has_extra = any(
-        item is not None
-        for item in (format, trajectory, trajectory_content, trajectory_format)
+    has_extra = (
+        any(
+            item is not None
+            for item in (format, trajectory, trajectory_content, trajectory_format)
+        )
+        or preload
     )
 
     if pdb_id is not None:
         if has_extra:
             raise ValueError(
-                "`pdb_id` cannot be combined with format or trajectory options."
+                "`pdb_id` cannot be combined with format, trajectory, or preload options."
             )
         return pdb_source(pdb_id), None
 
     if primary_count == 0:
         if has_extra:
             raise ValueError(
-                "Format and trajectory options require `topology` or `content`."
+                "Format, trajectory, and preload options require `topology` or `content`."
             )
         return {"kind": "empty"}, None
 
@@ -730,6 +743,7 @@ def build_source_with_streamer(
             format=fmt,
             binary=binary,
             data_name="content",
+            inline=preload,
         )
         return {"kind": "structure", "model": model}, None
 
@@ -742,12 +756,13 @@ def build_source_with_streamer(
         format=model_fmt,
         binary=model_binary,
         data_name="content",
+        inline=preload,
     )
     try:
         traj_fmt, traj_binary = _trajectory_format(
             resolved_traj_path, trajectory_format
         )
-        if resolved_traj_path is not None and open_streamer is not None:
+        if resolved_traj_path is not None and open_streamer is not None and not preload:
             streamer = open_streamer(resolved_traj_path, traj_fmt)
             if streamer is not None:
                 return (
@@ -766,6 +781,7 @@ def build_source_with_streamer(
             format=traj_fmt,
             binary=traj_binary,
             data_name="trajectory_content",
+            inline=preload,
         )
     except BaseException:
         release_files({"model": model})
@@ -782,6 +798,7 @@ def build_source(
     trajectory: Any = None,
     trajectory_content: Any = None,
     trajectory_format: Optional[str] = None,
+    preload: bool = False,
 ) -> Union[EmptySource, PdbSource, StructureSource, NativeSource]:
     source, _ = build_source_with_streamer(
         topology=topology,
@@ -791,6 +808,7 @@ def build_source(
         trajectory=trajectory,
         trajectory_content=trajectory_content,
         trajectory_format=trajectory_format,
+        preload=preload,
     )
     assert source["kind"] != "coordinates"
     return source

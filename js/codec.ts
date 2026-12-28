@@ -1,11 +1,17 @@
 // Pure binary codecs and file-format metadata shared across browser, Node workers, and tests.
 
+import { Cell } from 'molstar/lib/mol-math/geometry/spacegroup/cell.js';
+import { Vec3 } from 'molstar/lib/mol-math/linear-algebra.js';
+import { degToRad } from 'molstar/lib/mol-math/misc.js';
+
 export type Bytes = ArrayBuffer | ArrayBufferView | (ArrayLike<number> & { byteLength?: undefined });
 
+export type CellParams = [number, number, number, number, number, number];
+
 export type FrameEncoding =
-    | { encoding?: 'float32'; atom_count: number }
-    | { encoding: 'uint16'; atom_count: number; origin: [number, number, number]; scale: number }
-    | { encoding: 'xtc'; atom_count: number };
+    | { encoding?: 'float32'; atom_count: number; cell?: CellParams }
+    | { encoding: 'uint16'; atom_count: number; origin: [number, number, number]; scale: number; cell?: CellParams }
+    | { encoding: 'xtc'; atom_count: number; cell?: CellParams };
 
 export type FileRole = 'structure' | 'topology' | 'trajectory';
 
@@ -1049,6 +1055,112 @@ export function decodeXtcFrame(value: Bytes, target?: Float32Array, expectedAtom
 }
 
 const MAX_SAFE_ORIGIN = 2 ** 53 - 65536;
+const RAD_TO_DEG = 180 / Math.PI;
+const COORDINATES_CELL = new WeakMap<Float32Array, CellParams>();
+
+function validateCellParams(
+    a: number,
+    b: number,
+    c: number,
+    alpha: number,
+    beta: number,
+    gamma: number,
+): CellParams | undefined {
+    if (
+        !Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(c)
+        || !Number.isFinite(alpha) || !Number.isFinite(beta) || !Number.isFinite(gamma)
+    ) {
+        return undefined;
+    }
+    if (a <= 0 || b <= 0 || c <= 0) return undefined;
+    if (alpha <= 0 || alpha >= 180 || beta <= 0 || beta >= 180 || gamma <= 0 || gamma >= 180) {
+        return undefined;
+    }
+    const ca = Math.cos(degToRad(alpha));
+    const cb = Math.cos(degToRad(beta));
+    const cg = Math.cos(degToRad(gamma));
+    const volSq = 1 - ca * ca - cb * cb - cg * cg + 2 * ca * cb * cg;
+    if (!Number.isFinite(volSq) || volSq <= 1e-12) return undefined;
+    return [a, b, c, alpha, beta, gamma];
+}
+
+export function parseCellParams(value: unknown): CellParams | undefined {
+    if (!Array.isArray(value) || value.length !== 6) return undefined;
+    for (let i = 0; i < 6; i++) {
+        if (typeof value[i] !== 'number') return undefined;
+    }
+    return validateCellParams(value[0], value[1], value[2], value[3], value[4], value[5]);
+}
+
+export function parseCellHeader(value: string | null | undefined): CellParams | undefined {
+    if (!value) return undefined;
+    const parts = value.split(',');
+    if (parts.length !== 6) return undefined;
+    const nums = new Array<number>(6);
+    for (let i = 0; i < 6; i++) {
+        const trimmed = parts[i].trim();
+        if (!trimmed) return undefined;
+        nums[i] = Number(trimmed);
+    }
+    return validateCellParams(nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]);
+}
+
+export function parseXtcCell(value: Bytes): CellParams | undefined {
+    const chunk = toUint8Array(value);
+    if (chunk.byteLength < 56) return undefined;
+    const dv = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    const magic = dv.getInt32(0, false);
+    if (magic !== XTC_MAGIC_1995 && magic !== XTC_MAGIC_2023) return undefined;
+    const ax = dv.getFloat32(16, false) * 10;
+    const ay = dv.getFloat32(20, false) * 10;
+    const az = dv.getFloat32(24, false) * 10;
+    const bx = dv.getFloat32(28, false) * 10;
+    const by = dv.getFloat32(32, false) * 10;
+    const bz = dv.getFloat32(36, false) * 10;
+    const cx = dv.getFloat32(40, false) * 10;
+    const cy = dv.getFloat32(44, false) * 10;
+    const cz = dv.getFloat32(48, false) * 10;
+    if (
+        !Number.isFinite(ax) || !Number.isFinite(ay) || !Number.isFinite(az)
+        || !Number.isFinite(bx) || !Number.isFinite(by) || !Number.isFinite(bz)
+        || !Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(cz)
+    ) {
+        return undefined;
+    }
+    const a = Math.hypot(ax, ay, az);
+    const b = Math.hypot(bx, by, bz);
+    const c = Math.hypot(cx, cy, cz);
+    if (!(a > 0) || !(b > 0) || !(c > 0) || !Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(c)) {
+        return undefined;
+    }
+    const det = ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx);
+    if (!Number.isFinite(det) || Math.abs(det) <= 1e-6) return undefined;
+    const clamp = (v: number) => (v < -1 ? -1 : v > 1 ? 1 : v);
+    const alpha = Math.acos(clamp((bx * cx + by * cy + bz * cz) / (b * c))) * RAD_TO_DEG;
+    const beta = Math.acos(clamp((ax * cx + ay * cy + az * cz) / (a * c))) * RAD_TO_DEG;
+    const gamma = Math.acos(clamp((ax * bx + ay * by + az * bz) / (a * b))) * RAD_TO_DEG;
+    return validateCellParams(a, b, c, alpha, beta, gamma);
+}
+
+export function cellFromParams(params: CellParams | undefined): Cell | undefined {
+    if (!params) return undefined;
+    const checked = validateCellParams(params[0], params[1], params[2], params[3], params[4], params[5]);
+    if (!checked) return undefined;
+    return Cell.create(
+        Vec3.create(checked[0], checked[1], checked[2]),
+        Vec3.create(degToRad(checked[3]), degToRad(checked[4]), degToRad(checked[5])),
+    );
+}
+
+export function attachCoordinatesCell(coordinates: Float32Array, cell: CellParams | undefined): Float32Array {
+    if (cell) COORDINATES_CELL.set(coordinates, cell);
+    else COORDINATES_CELL.delete(coordinates);
+    return coordinates;
+}
+
+export function getCoordinatesCell(coordinates: Float32Array): CellParams | undefined {
+    return COORDINATES_CELL.get(coordinates);
+}
 
 export function decodeCoordinates(content: FrameEncoding, value: Bytes, target?: Float32Array): Float32Array {
     if (content.encoding === 'xtc') {
@@ -1056,15 +1168,19 @@ export function decodeCoordinates(content: FrameEncoding, value: Bytes, target?:
         if (!Number.isInteger(count) || count <= 0) {
             throw new Error('Invalid XTC coordinate frame atom count.');
         }
-        return decodeXtcFrame(value, target, count);
+        const out = decodeXtcFrame(value, target, count);
+        return attachCoordinatesCell(out, parseXtcCell(value) ?? parseCellParams(content.cell));
     }
     if (content.encoding !== 'uint16') {
         const coords = bytesToFloat32Array(value);
+        let out: Float32Array;
         if (target && target.length === coords.length) {
             target.set(coords);
-            return target;
+            out = target;
+        } else {
+            out = coords;
         }
-        return coords;
+        return attachCoordinatesCell(out, parseCellParams(content.cell));
     }
     const rawBytes = toUint8Array(value);
     const count = content.atom_count;
@@ -1119,7 +1235,7 @@ export function decodeCoordinates(content: FrameEncoding, value: Bytes, target?:
         coordinates[i + 3] = (b2 + steps[i + 3]) * scale;
     }
     for (; i < n3; i++) coordinates[i] = (b2 + steps[i]) * scale;
-    return coordinates;
+    return attachCoordinatesCell(coordinates, parseCellParams(content.cell));
 }
 
 // --- AMTP v1 binary columnar topology encoder ---

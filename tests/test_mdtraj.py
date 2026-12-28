@@ -1530,3 +1530,326 @@ def test_out_of_order_residues_and_corrupted_gapped_atom_index():
     )
     with pytest.raises(ValueError, match="outside the trajectory"):
         MolView.from_mdtraj(bad_traj, preload=True)
+
+
+def test_nucleic_check_avoids_ru_ions_free_nucleobases_and_amber_strand_breaks():
+    # 1. Two consecutive 1-atom RU ions (RU 501, RU 502) in the same chain stay complete.
+    top_ru = md.Topology()
+    ch = top_ru.add_chain(chain_id="A")
+    ala1 = top_ru.add_residue("ALA", ch, resSeq=1)
+    n1 = top_ru.add_atom("N", md.element.nitrogen, ala1)
+    ca1 = top_ru.add_atom("CA", md.element.carbon, ala1)
+    top_ru.add_bond(n1, ca1)
+    ru1 = top_ru.add_residue("RU", ch, resSeq=501)
+    top_ru.add_atom("RU", md.element.ruthenium, ru1)
+    ru2 = top_ru.add_residue("RU", ch, resSeq=502)
+    top_ru.add_atom("RU", md.element.ruthenium, ru2)
+    xyz_ru = np.array(
+        [[[0.0, 0.0, 0.0], [0.145, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]]],
+        dtype=np.float32,
+    )
+    v_ru = MolView.from_mdtraj(md.Trajectory(xyz_ru, top_ru), preload=True)
+    try:
+        assert "bonds_complete" not in _amtp_header(v_ru._source["model"]["data"])
+    finally:
+        v_ru.close()
+
+    # 2. Consecutive free nucleobase ligands (ADE 501, ADE 502) lacking O3'/P stay complete.
+    top_ade = md.Topology()
+    ch_a = top_ade.add_chain(chain_id="A")
+    ala = top_ade.add_residue("ALA", ch_a, resSeq=1)
+    top_ade.add_bond(
+        top_ade.add_atom("N", md.element.nitrogen, ala),
+        top_ade.add_atom("CA", md.element.carbon, ala),
+    )
+    for seq in (501, 502):
+        ade = top_ade.add_residue("ADE", ch_a, resSeq=seq)
+        top_ade.add_bond(
+            top_ade.add_atom("N9", md.element.nitrogen, ade),
+            top_ade.add_atom("C8", md.element.carbon, ade),
+        )
+    xyz_ade = np.array(
+        [
+            [
+                [0.0, 0.0, 0.0],
+                [0.145, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [2.14, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+                [3.14, 0.0, 0.0],
+            ]
+        ],
+        dtype=np.float32,
+    )
+    v_ade = MolView.from_mdtraj(md.Trajectory(xyz_ade, top_ade), preload=True)
+    try:
+        assert "bonds_complete" not in _amtp_header(v_ade._source["model"]["data"])
+    finally:
+        v_ade.close()
+
+    # 3. Single-chain AMBER dsDNA (DA5 1 - DT3 2 | DA5 3 - DT3 4) with 3'->5' strand break
+    #    stays complete even if the 5'-terminal DA5 carries a 5'-phosphate P atom.
+    top_dna = md.Topology()
+    ch_d = top_dna.add_chain(chain_id="A")
+    da5_1 = top_dna.add_residue("DA5", ch_d, resSeq=1)
+    c4_1 = top_dna.add_atom("C4'", md.element.carbon, da5_1)
+    o3_1 = top_dna.add_atom("O3'", md.element.oxygen, da5_1)
+    dt3_2 = top_dna.add_residue("DT3", ch_d, resSeq=2)
+    p_2 = top_dna.add_atom("P", md.element.phosphorus, dt3_2)
+    o3_2 = top_dna.add_atom("O3'", md.element.oxygen, dt3_2)
+    da5_3 = top_dna.add_residue("DA5", ch_d, resSeq=3)
+    p_3 = top_dna.add_atom("P", md.element.phosphorus, da5_3)
+    o3_3 = top_dna.add_atom("O3'", md.element.oxygen, da5_3)
+    dt3_4 = top_dna.add_residue("DT3", ch_d, resSeq=4)
+    p_4 = top_dna.add_atom("P", md.element.phosphorus, dt3_4)
+    o3_4 = top_dna.add_atom("O3'", md.element.oxygen, dt3_4)
+    for a, b in [
+        (c4_1, o3_1),
+        (o3_1, p_2),
+        (p_2, o3_2),
+        (p_3, o3_3),
+        (o3_3, p_4),
+        (p_4, o3_4),
+    ]:
+        top_dna.add_bond(a, b)
+    xyz_dna = np.array(
+        [
+            [
+                [0.0, 0.0, 0.0],
+                [0.15, 0.0, 0.0],
+                [0.31, 0.0, 0.0],
+                [0.46, 0.0, 0.0],
+                [0.0, 2.0, 0.0],
+                [0.15, 2.0, 0.0],
+                [0.31, 2.0, 0.0],
+                [0.46, 2.0, 0.0],
+            ]
+        ],
+        dtype=np.float32,
+    )
+    v_dna = MolView.from_mdtraj(md.Trajectory(xyz_dna, top_dna), preload=True)
+    try:
+        assert "bonds_complete" not in _amtp_header(v_dna._source["model"]["data"])
+    finally:
+        v_dna.close()
+
+
+def test_cys_hg1_and_covalent_check_thresholds_vs_crystallographic_clashes():
+    # 1. Reduced CYS pair with CHARMM/GROMACS thiol hydrogen HG1 at SG-SG=2.40 A stays complete.
+    top_hg1 = md.Topology()
+    ch = top_hg1.add_chain(chain_id="A")
+    for seq in (1, 10):
+        r = top_hg1.add_residue("CYS", ch, resSeq=seq)
+        cb = top_hg1.add_atom("CB", md.element.carbon, r)
+        sg = top_hg1.add_atom("SG", md.element.sulfur, r)
+        hg1 = top_hg1.add_atom("HG1", md.element.hydrogen, r)
+        top_hg1.add_bond(cb, sg)
+        top_hg1.add_bond(sg, hg1)
+    xyz_hg1 = np.array(
+        [
+            [
+                [-0.18, 0.0, 0.0],
+                [0.00, 0.0, 0.0],
+                [0.00, 0.13, 0.0],
+                [0.42, 0.0, 0.0],
+                [0.24, 0.0, 0.0],  # 2.40 A from first SG
+                [0.24, -0.13, 0.0],
+            ]
+        ],
+        dtype=np.float32,
+    )
+    v_hg1 = MolView.from_mdtraj(md.Trajectory(xyz_hg1, top_hg1), preload=True)
+    try:
+        assert "bonds_complete" not in _amtp_header(v_hg1._source["model"]["data"])
+    finally:
+        v_hg1.close()
+
+    # 2. Crystallographic partial-occupancy overlaps & unminimized lipid clashes stay complete:
+    #    - SO4.O4-GLU.OE1 (1.28 A O-O)
+    #    - EOH.C2-SER.OG (1.74 A C-O)
+    #    - POPC-POPC (1.85 A C-C)
+    #    - Generic non-buffer LIG with 1.28 A O-O, 1.28 A N-N, or 1.74 A C-O (> 1.62 A)
+    def _build_two_res_contact(
+        r1_name,
+        a1_spec,
+        r2_name,
+        a2_spec,
+        dist_nm,
+        *,
+        same_chain=False,
+    ):
+        top = md.Topology()
+        ch1 = top.add_chain(chain_id="A")
+        ch2 = ch1 if same_chain else top.add_chain(chain_id="B")
+        res1 = top.add_residue(r1_name, ch1, resSeq=1)
+        a1a = top.add_atom(a1_spec[0][0], a1_spec[0][1], res1)
+        a1b = top.add_atom(a1_spec[1][0], a1_spec[1][1], res1)
+        top.add_bond(a1a, a1b)
+        res2 = top.add_residue(r2_name, ch2, resSeq=2)
+        a2a = top.add_atom(a2_spec[0][0], a2_spec[0][1], res2)
+        a2b = top.add_atom(a2_spec[1][0], a2_spec[1][1], res2)
+        top.add_bond(a2a, a2b)
+        xyz = np.array(
+            [
+                [
+                    [-0.15, 0.0, 0.0],
+                    [0.00, 0.0, 0.0],
+                    [dist_nm, 0.0, 0.0],
+                    [dist_nm + 0.15, 0.0, 0.0],
+                ]
+            ],
+            dtype=np.float32,
+        )
+        return md.Trajectory(xyz, top)
+
+    false_positive_cases = [
+        (
+            "GLU",
+            [("CD", md.element.carbon), ("OE1", md.element.oxygen)],
+            "SO4",
+            [("O4", md.element.oxygen), ("S", md.element.sulfur)],
+            0.128,
+            False,
+        ),
+        (
+            "SER",
+            [("CB", md.element.carbon), ("OG", md.element.oxygen)],
+            "EOH",
+            [("C2", md.element.carbon), ("C1", md.element.carbon)],
+            0.174,
+            False,
+        ),
+        (
+            "POPC",
+            [("C1", md.element.carbon), ("C2", md.element.carbon)],
+            "POPC",
+            [("C1", md.element.carbon), ("C2", md.element.carbon)],
+            0.185,
+            True,
+        ),
+        (
+            "GLU",
+            [("CD", md.element.carbon), ("OE1", md.element.oxygen)],
+            "LIG",
+            [("O1", md.element.oxygen), ("C1", md.element.carbon)],
+            0.128,
+            False,
+        ),
+        (
+            "LYS",
+            [("CE", md.element.carbon), ("NZ", md.element.nitrogen)],
+            "LIG",
+            [("N1", md.element.nitrogen), ("C1", md.element.carbon)],
+            0.128,
+            False,
+        ),
+        (
+            "SER",
+            [("CB", md.element.carbon), ("OG", md.element.oxygen)],
+            "LIG",
+            [("C2", md.element.carbon), ("C1", md.element.carbon)],
+            0.174,
+            False,
+        ),
+    ]
+    for r1n, a1s, r2n, a2s, dist_nm, same_ch in false_positive_cases:
+        traj_fp = _build_two_res_contact(
+            r1n, a1s, r2n, a2s, dist_nm, same_chain=same_ch
+        )
+        view_fp = MolView.from_mdtraj(traj_fp, preload=True)
+        try:
+            assert "bonds_complete" not in _amtp_header(
+                view_fp._source["model"]["data"]
+            ), f"False positive on {r1n}-{r2n} at {dist_nm} nm"
+        finally:
+            view_fp.close()
+
+    # 3. Genuine missing covalent links still emit bonds_complete=False:
+    #    - NAG.C1-ASN.ND2 (1.45 A C-N <= 1.67 A)
+    #    - CYS.SG-LIG.C (1.82 A S-C <= 2.01 A)
+    #    - Consecutive same-chain LEU.C-CRO.N1 (1.79 A <= 1.85 A)
+    true_positive_cases = [
+        (
+            "ASN",
+            [("CG", md.element.carbon), ("ND2", md.element.nitrogen)],
+            "NAG",
+            [("C1", md.element.carbon), ("C2", md.element.carbon)],
+            0.145,
+            False,
+        ),
+        (
+            "CYS",
+            [("CB", md.element.carbon), ("SG", md.element.sulfur)],
+            "LIG",
+            [("C1", md.element.carbon), ("C2", md.element.carbon)],
+            0.182,
+            False,
+        ),
+        (
+            "LEU",
+            [("CA", md.element.carbon), ("C", md.element.carbon)],
+            "CRO",
+            [("N1", md.element.nitrogen), ("CA1", md.element.carbon)],
+            0.179,
+            True,
+        ),
+    ]
+    for r1n, a1s, r2n, a2s, dist_nm, same_ch in true_positive_cases:
+        traj_tp = _build_two_res_contact(
+            r1n, a1s, r2n, a2s, dist_nm, same_chain=same_ch
+        )
+        view_tp = MolView.from_mdtraj(traj_tp, preload=True)
+        try:
+            assert (
+                _amtp_header(view_tp._source["model"]["data"])["bonds_complete"]
+                is False
+            ), f"Missed covalent link on {r1n}-{r2n} at {dist_nm} nm"
+        finally:
+            view_tp.close()
+
+
+def test_mdtraj_single_atom_force_field_ion_elements():
+    ion_cases = [
+        ("POT", "POT", md.element.phosphorus, "K"),
+        ("K+", "K+", md.element.virtual_site, "K"),
+        ("SOD", "SOD", md.element.sulfur, "NA"),
+        ("NA+", "NA+", md.element.virtual_site, "NA"),
+        ("CLA", "CLA", md.element.carbon, "CL"),
+        ("CL-", "CL-", md.element.virtual_site, "CL"),
+        ("CAL", "CAL", md.element.carbon, "CA"),
+        ("CA2", "CA2", md.element.carbon, "CA"),
+        ("CA2+", "CA2+", md.element.virtual_site, "CA"),
+        ("CES", "CES", md.element.carbon, "CS"),
+        ("LIT", "LIT", md.element.virtual_site, "LI"),
+        ("RUB", "RUB", md.element.virtual_site, "RB"),
+        ("MG2+", "MG2+", md.element.virtual_site, "MG"),
+        ("ZN2+", "ZN2+", md.element.virtual_site, "ZN"),
+    ]
+    top = md.Topology()
+    ch_ions = top.add_chain(chain_id="I")
+    for seq, (rname, aname, bad_elem, _expected) in enumerate(ion_cases, start=1):
+        res = top.add_residue(rname, ch_ions, resSeq=seq)
+        top.add_atom(aname, bad_elem, res)
+    # Multi-atom CLA cofactor (e.g. Chlorophyll A) must NOT be overridden to CL.
+    ch_chl = top.add_chain(chain_id="C")
+    chl = top.add_residue("CLA", ch_chl, resSeq=100)
+    top.add_atom("MG", md.element.magnesium, chl)
+    top.add_atom("C1A", md.element.carbon, chl)
+
+    xyz = np.zeros((1, top.n_atoms, 3), dtype=np.float32)
+    traj = md.Trajectory(xyz, top)
+    view = MolView.from_mdtraj(traj, preload=True)
+    try:
+        decoded = _decode_topology_columns(view._source["model"]["data"])
+        expected_elems = [exp for _, _, _, exp in ion_cases] + ["MG", "C"]
+        assert decoded["elements"] == expected_elems
+    finally:
+        view.close()
+
+    # Subsetting to 1 atom of multi-atom CLA still keeps its true element ("MG"), not "CL".
+    sub_view = MolView.from_mdtraj(traj, atom_indices=[len(ion_cases)], preload=True)
+    try:
+        sub_decoded = _decode_topology_columns(sub_view._source["model"]["data"])
+        assert sub_decoded["elements"] == ["MG"]
+    finally:
+        sub_view.close()

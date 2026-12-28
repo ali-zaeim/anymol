@@ -52,8 +52,10 @@ Anymol streams molecular dynamics trajectories directly from **MDAnalysis** ([`M
     )
     ```
 
-!!! note "Native trajectory formats"
+!!! note "Local file out-of-core streaming & native formats"
     [`MolView(topology, trajectory=...)`][anymol.MolView] supports `xtc` (`.xtc`), `dcd` (`.dcd`), `trr` (`.trr`), `nctraj` (`.nc`, `.nctraj`), and `lammpstrj` (pass `trajectory_format="lammpstrj"` explicitly for LAMMPS dump files).
+
+    Local trajectory files stream out-of-core frame-by-frame—`.xtc` sends raw compressed frame bytes straight to the browser decoder with zero Python decompression, while `.dcd`, `.trr`, `.nc`/`.nctraj`, and `.lammpstrj` stream planar `float32` frames—with per-frame periodic unit cells and immediate [`view.frame_count`][anymol.MolView.frame_count] / [`LinkedView`][anymol.LinkedView] support. Pass `preload=True` (or in-memory `trajectory_content=`) to embed files upfront for Mol*'s in-browser native loader.
 
     Topology files can be any structure format (`pdb`, `gro`, `mmcif`, ...) or a topology-only format (`psf`, `prmtop`/`.parm7`, `top`).
 
@@ -98,16 +100,19 @@ Viewer frame indices ([`view.frame`][anymol.MolView.frame], [`view.displayed_fra
 
 ## Streaming, preloading, and precision
 
-By default (`preload=False`), [`from_mdanalysis`][anymol.MolView.from_mdanalysis] and [`from_mdtraj`][anymol.MolView.from_mdtraj] stream frames on demand so large trajectories open immediately:
+By default (`preload=False`), local files opened via [`MolView(topology, trajectory=...)`][anymol.MolView] and views created with [`from_mdanalysis`][anymol.MolView.from_mdanalysis] / [`from_mdtraj`][anymol.MolView.from_mdtraj] stream frames on demand so large trajectories open immediately:
 
-- **Local notebooks**: Untransformed MDAnalysis file readers and MDTraj trajectories stream frames over a zero-deflate loopback HTTP server for low-latency playback.
-- **Remote kernels or on-the-fly transformations**: If the loopback server is unreachable or `u.trajectory.transformations` is active, frames stream over binary widget messages.
-- **`preload=True`**: Transfers all selected frames upfront as planar `float32` so playback runs entirely in the browser with no further Python round-trips.
-- **`precision`**: Controls quantization when streaming over widget messages:
-    - `"auto"` (default): Losslessly encodes coordinates lying on a `0.01 Å` grid (such as XTC/GRO) as `uint16` and sends full `float32` otherwise.
-    - `None`: Always sends `float32`.
-    - Positive `float` (e.g. `0.01`): Quantizes streamed frames to that spacing in Å.
+- **Local notebooks**: Local trajectory files, untransformed MDAnalysis file readers, and MDTraj trajectories stream frames over a zero-deflate loopback HTTP server for low-latency playback.
+- **Remote kernels or on-the-fly transformations**: If the loopback server is unreachable or `u.trajectory.transformations` is active, frames stream over binary widget messages (with automatic fallback for local files).
+- **`preload=True`**: Transfers all frames upfront so playback runs entirely in the browser with no further Python round-trips—planar `float32` frames for `from_mdanalysis` / `from_mdtraj`, or inline file bytes loaded natively by Mol* for `MolView(topology, trajectory=..., preload=True)`.
+- **`precision`** (`from_mdanalysis` / `from_mdtraj`): Controls coordinate quantization for streamed frames:
+    - `"auto"` (default): Streams full `float32` over loopback HTTP; over widget messages, losslessly encodes coordinates lying on a `0.01 Å` grid (such as XTC/GRO) as `uint16` and sends full `float32` otherwise.
+    - `None`: Always sends full `float32` over both loopback HTTP and widget messages.
+    - Positive `float` (e.g. `0.01`): Quantizes streamed frames to that spacing in Å over both widget messages (`uint16`) and loopback HTTP (`float32` quantized to the requested grid).
 - **`include_guessed_bonds`** (`from_mdanalysis` only, default `False`): Set `True` to include bonds flagged as guessed by MDAnalysis.
+
+!!! tip "Static HTML export (`nbconvert`)"
+    In Jupyter notebooks, `MolView` deduplicates the Mol* frontend bundle across views using a lightweight shim that fetches the bundle once from the active Python kernel. When exporting notebooks to standalone offline HTML (for example with `jupyter nbconvert --to html`), set `ANYMOL_INLINE_ESM=1` in the environment before creating views so the bundle is embedded inline. (In **marimo**, inline embedding is enabled automatically for `marimo export html`.)
 
 ## Coloring by per-atom data (`b_factors`)
 

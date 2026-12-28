@@ -158,9 +158,10 @@ class MolView(anywidget.AnyWidget):
 
     Load a local structure/topology file with `topology`, in-memory contents
     with `content`, or a PDBe entry with `pdb_id`. Pair `topology` or `content`
-    with `trajectory` or `trajectory_content` for native trajectory files, or
-    construct a view from analysis objects via `MolView.from_mdanalysis` and
-    `MolView.from_mdtraj`.
+    with `trajectory` or `trajectory_content` for trajectory files (local
+    `.xtc`, `.dcd`, `.trr`, `.nc`/`.nctraj`, and `.lammpstrj` files stream
+    out-of-core on demand with per-frame unit cells), or construct a view from
+    analysis objects via `MolView.from_mdanalysis` and `MolView.from_mdtraj`.
 
     Every layer-based scene method (`set_representations`, `set_colors`,
     `set_tooltips`, `set_measurements`, `set_interactions`) accepts a single
@@ -173,6 +174,11 @@ class MolView(anywidget.AnyWidget):
     or MDAnalysis / MDTraj objects on views created from them. Colors accept
     `0xRRGGBB` integers, `"#RRGGBB"`, `"0xRRGGBB"`, `"#RGB"`, `"rgb(r, g, b)"`,
     or CSS/Mol* color names.
+
+    In Jupyter notebooks, views deduplicate the Mol* frontend bundle via a
+    lightweight kernel shim by default; set `ANYMOL_INLINE_ESM=1` before
+    creating views when exporting notebooks to offline static HTML (for example
+    with `jupyter nbconvert`).
 
     Args:
         topology: Positional or keyword local structure or topology file path
@@ -189,13 +195,22 @@ class MolView(anywidget.AnyWidget):
             downloaded from PDBe in the browser. Cannot be combined with
             `format` or trajectory options.
         trajectory: Local trajectory file path (`str` or `os.PathLike`) paired
-            with `topology` or `content`.
+            with `topology` or `content`. Local `.xtc`, `.dcd`, `.trr`,
+            `.nc`/`.nctraj`, and `.lammpstrj` files stream out-of-core on
+            demand with per-frame unit cells when present (falling back to
+            Mol*'s native loader for unsupported variants).
         trajectory_content: In-memory trajectory contents (`bytes`, or `str`
             for `"lammpstrj"`).
         trajectory_format: Explicit trajectory format (`"xtc"`, `"dcd"`,
             `"trr"`, `"nctraj"`, `"lammpstrj"`). Inferred from `.xtc`, `.dcd`,
             `.trr`, `.nc`, `.nctraj`, or defaults to `"xtc"`. Pass
             `trajectory_format="lammpstrj"` explicitly for LAMMPS dump files.
+        preload: When `False` (default), local trajectory files stream
+            out-of-core on demand and local structure/topology files are served
+            over loopback HTTP when available. When `True`, embed local file
+            contents upfront so Mol* loads the entire trajectory in the browser
+            with no further Python round-trips (useful for small files and
+            standalone HTML exports).
         show_playback: Show the draggable trajectory playback bar when a
             trajectory is loaded (default `True`).
         width: CSS width of the widget (default `"100%"`).
@@ -285,6 +300,7 @@ class MolView(anywidget.AnyWidget):
         trajectory: str | os.PathLike[str] | None = None,
         trajectory_content: str | bytes | bytearray | memoryview | None = None,
         trajectory_format: Optional[str] = None,
+        preload: bool = False,
         show_playback: bool = True,
         width: str = "100%",
         height: str = "auto",
@@ -302,6 +318,7 @@ class MolView(anywidget.AnyWidget):
 
         width = validate_non_empty_string(width, "width").strip()
         height = validate_non_empty_string(height, "height").strip()
+        strict_bool(preload, "preload")
         strict_bool(show_playback, "show_playback")
         strict_bool(show_panels, "show_panels")
         coerced_bg = coerce_background(background)
@@ -319,6 +336,7 @@ class MolView(anywidget.AnyWidget):
             trajectory=trajectory,
             trajectory_content=trajectory_content,
             trajectory_format=trajectory_format,
+            preload=preload,
             open_streamer=_open_streamer,
         )
 
@@ -445,11 +463,13 @@ class MolView(anywidget.AnyWidget):
                 binary widget messages for remote kernels and active
                 `u.trajectory.transformations`); when `True`, transfers all
                 selected frames upfront as planar `float32`.
-            precision: Quantization for widget-streamed frames: `"auto"`
+            precision: Quantization for streamed frames: `"auto"` streams full
+                `float32` over loopback HTTP, and over widget messages
                 losslessly encodes frames lying on a `0.01 Å` grid (e.g.
                 XTC/GRO) as `uint16` and sends `float32` otherwise; `None`
-                forces `float32`; a positive float quantizes streamed frames to
-                that spacing in Å.
+                always sends `float32`; a positive float quantizes streamed
+                frames to that spacing in Å over both widget messages and
+                loopback HTTP.
             include_guessed_bonds: Whether to include bonds flagged as guessed
                 by MDAnalysis (default `False`).
             b_factors: Optional 1D array of finite per-atom values (e.g. RMSF)
@@ -518,8 +538,9 @@ class MolView(anywidget.AnyWidget):
             preload: When `False` (default), frames stream on demand; when
                 `True`, transfers all selected frames upfront as planar
                 `float32`.
-            precision: Quantization for widget-streamed frames (`"auto"`,
-                `None` for `float32`, or a positive spacing in Å).
+            precision: Quantization for streamed frames (`"auto"`, `None` for
+                full `float32`, or a positive spacing in Å applied over both
+                widget messages and loopback HTTP).
             b_factors: Optional 1D array of finite per-atom values (e.g. RMSF)
                 written to the topology's B-factor column for
                 `color_theme="uncertainty"`.
@@ -1024,7 +1045,7 @@ class MolView(anywidget.AnyWidget):
 
     @property
     def frame_count(self) -> int:
-        """Number of frames in the trajectory (`0` for static structures or before a native trajectory loads)."""
+        """Number of frames in the trajectory (`0` for static structures or before an in-memory/fallback native trajectory loads; known immediately for streamed local files and MDAnalysis/MDTraj views)."""
         kind = self._source["kind"]
         if kind == "coordinates":
             return int(self._source["frame_count"])

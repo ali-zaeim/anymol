@@ -1,6 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { decodeCoordinates, decodeXtcFrame } from '../js/codec.ts';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+    cellFromParams,
+    decodeCoordinates,
+    decodeXtcFrame,
+    getCoordinatesCell,
+    parseCellHeader,
+    parseXtcCell,
+} from '../js/codec.ts';
 import { TrajectoryPlayback } from '../js/playback/playback.ts';
 import { CoordinateFrames } from '../js/playback/trajectory.ts';
 import { deferred } from './helpers.mjs';
@@ -649,4 +660,149 @@ test('decodeXtcFrame rejects mismatched lsize for natoms <= 9 and subnormal prec
             /Invalid XTC precision/,
         );
     }
+});
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+function findPythonWithMdaTests() {
+    const venvPy = process.platform === 'win32'
+        ? join(repoRoot, '.venv', 'Scripts', 'python.exe')
+        : join(repoRoot, '.venv', 'bin', 'python');
+    for (const cmd of [venvPy, 'python3', 'python']) {
+        if (cmd === venvPy && !existsSync(cmd)) continue;
+        try {
+            execFileSync(cmd, ['-c', 'import MDAnalysisTests.datafiles'], { stdio: 'ignore' });
+            return cmd;
+        } catch {
+            // Try next candidate.
+        }
+    }
+    return null;
+}
+
+function splitFirstTwoXtcFrames(buf) {
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const frameLenAt = off => {
+        const magic = dv.getInt32(off, false);
+        const natoms = dv.getInt32(off + 4, false);
+        if (natoms <= 9) return 56 + natoms * 12;
+        const hdrBytes = magic === 2023 ? 96 : 92;
+        const bytecnt = magic === 2023 ? Number(dv.getBigUint64(off + 88, false)) : dv.getUint32(off + 88, false);
+        return hdrBytes + ((bytecnt + 3) & ~3);
+    };
+    const len0 = frameLenAt(0);
+    const len1 = frameLenAt(len0);
+    return [buf.subarray(0, len0), buf.subarray(len0, len0 + len1)];
+}
+
+test('parseXtcCell extracts triclinic boxes on real GRO+XTC and synthetic XTC frames', () => {
+    // Synthetic triclinic XTC (magic 1995 & 2023) and zero-box rejection.
+    const boxNm0 = [8.0017004, 0, 0, 0, 8.0017004, 0, 4.0008502, 4.0008502, 5.6580563];
+    for (const magic of [1995, 2023]) {
+        const raw = buildUncompressedXtcFrame([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], magic);
+        assert.equal(parseXtcCell(raw), undefined, `magic ${magic}: zero box yields undefined`);
+        const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+        for (let i = 0; i < 9; i++) dv.setFloat32(16 + i * 4, boxNm0[i], false);
+        const parsed = parseXtcCell(raw);
+        assert.ok(parsed, `magic ${magic}: valid triclinic box parsed`);
+        for (let i = 0; i < 3; i++) assert.ok(Math.abs(parsed[i] - 80.017) < 1e-3);
+        assert.ok(Math.abs(parsed[3] - 60) < 1e-3);
+        assert.ok(Math.abs(parsed[4] - 60) < 1e-3);
+        assert.ok(Math.abs(parsed[5] - 90) < 1e-3);
+    }
+
+    // Real GROMACS GRO+XTC datafile (MDAnalysisTests.datafiles.XTC).
+    const py = findPythonWithMdaTests();
+    if (!py) return;
+    const xtcPath = execFileSync(py, ['-c', 'from MDAnalysisTests import datafiles as df; print(df.XTC)'], {
+        encoding: 'utf8',
+    }).trim();
+    const xtcBytes = readFileSync(xtcPath);
+    const [f0, f1] = splitFirstTwoXtcFrames(new Uint8Array(xtcBytes.buffer, xtcBytes.byteOffset, xtcBytes.byteLength));
+    const cell0 = parseXtcCell(f0);
+    const cell1 = parseXtcCell(f1);
+    assert.ok(cell0 && cell1, 'real GRO+XTC frames 0 and 1 parse valid cells');
+    for (let i = 0; i < 3; i++) {
+        assert.ok(Math.abs(cell0[i] - 80.017) < 1e-3, `F0 axis ${i}: ${cell0[i]}`);
+        assert.ok(Math.abs(cell1[i] - 80.1301) < 1e-3, `F1 axis ${i}: ${cell1[i]}`);
+    }
+    assert.ok(Math.abs(cell0[3] - 60) < 1e-3 && Math.abs(cell0[4] - 60) < 1e-3 && Math.abs(cell0[5] - 90) < 1e-3);
+    assert.ok(Math.abs(cell1[3] - 60) < 1e-3 && Math.abs(cell1[4] - 60) < 1e-3 && Math.abs(cell1[5] - 90) < 1e-3);
+});
+
+test('parseCellHeader, CoordinateFrames, and HTTP/comm decoding attach per-frame Cell', async t => {
+    assert.deepEqual(parseCellHeader('31.979,35.845,36.197,90,90,90'), [31.979, 35.845, 36.197, 90, 90, 90]);
+    assert.deepEqual(parseCellHeader(' 80.017, 80.017, 80.017, 60, 60, 90 '), [80.017, 80.017, 80.017, 60, 60, 90]);
+    for (const bad of [null, '', '10,10,10', '0,10,10,90,90,90', '10,10,10,180,90,90', '10,10,10,150,150,150', 'NaN,10,10,90,90,90', '10,,10,90,90,90']) {
+        assert.equal(parseCellHeader(bad), undefined, `rejects invalid header ${JSON.stringify(bad)}`);
+    }
+
+    const cell0 = cellFromParams([80.017, 80.017, 80.017, 60, 60, 90]);
+    const cell1 = cellFromParams([80.1301, 80.1301, 80.1301, 60, 60, 90]);
+    assert.ok(cell0 && cell1);
+
+    // CoordinateFrames attaches cell for both identity and reordered double-buffered banks,
+    // and clears stale cell when a bank is reused by a frame without cell.
+    for (const ordering of [undefined, Int32Array.from([1, 0])]) {
+        const frames = new CoordinateFrames(2, ordering);
+        const f0 = frames.get(0, new Float32Array([1, 2, 3, 4, 5, 6]), cell0);
+        assert.equal(f0.cell, cell0);
+        frames.activate(f0);
+        const f1 = frames.get(1, new Float32Array([7, 8, 9, 10, 11, 12]), cell1);
+        assert.equal(f1.cell, cell1);
+        frames.activate(f1);
+        const f2NoCell = frames.get(2, new Float32Array([1, 1, 1, 2, 2, 2]));
+        assert.equal(f2NoCell.cell, undefined, 'reused bank clears cell when absent');
+    }
+
+    // Comm decodeCoordinates attaches content.cell for float32/uint16 and box for xtc.
+    const f32WithCell = decodeCoordinates(
+        { atom_count: 2, cell: [40, 50, 60, 75, 80, 85] },
+        new Float32Array([1, 2, 3, 4, 5, 6]),
+    );
+    assert.deepEqual(getCoordinatesCell(f32WithCell), [40, 50, 60, 75, 80, 85]);
+    const frameAuto = new CoordinateFrames(2).get(0, f32WithCell);
+    assert.ok(frameAuto.cell);
+    assert.ok(Math.abs(frameAuto.cell.size[0] - 40) < 1e-5);
+
+    // HTTP fetchServedFrame propagates X-Anymol-Cell into atomicCoordinateFrame.cell.
+    const realFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = realFetch; });
+    const cellHeaders = ['80.017,80.017,80.017,60,60,90', '80.1301,80.1301,80.1301,60,60,90'];
+    globalThis.fetch = async url => {
+        const frame = Number(url.split('/').at(-1));
+        const slice = coordinates.slice(frame * SIZE, (frame + 1) * SIZE);
+        return new Response(slice.buffer, {
+            status: 200,
+            headers: {
+                'x-anymol-frame': '1',
+                'x-anymol-cell': cellHeaders[frame],
+            },
+        });
+    };
+    const f = fixture({ framesUrl: 'http://cell-kernel/token/frames', frameCount: 2, intervalMs: 0 });
+    const capturedCells = [];
+    const origBuild = f.plugin.build;
+    f.plugin.build = () => ({
+        to: () => ({
+            update: params => {
+                if (params.atomicCoordinateFrame) {
+                    capturedCells.push({
+                        frame: params.frameIndex,
+                        cell: params.atomicCoordinateFrame.cell,
+                    });
+                }
+                return origBuild().to().update(params);
+            },
+        }),
+    });
+    await load(f);
+    f.setInput({ playing: true });
+    await until(() => !f.state.playing, 'cell HTTP playback');
+    assert.equal(capturedCells.length, 1);
+    assert.equal(capturedCells[0].frame, 1);
+    assert.ok(capturedCells[0].cell);
+    assert.ok(Math.abs(capturedCells[0].cell.size[0] - 80.1301) < 1e-3);
+    assert.ok(Math.abs(capturedCells[0].cell.anglesInRadians[0] * (180 / Math.PI) - 60) < 1e-3);
+    f.player.dispose();
 });

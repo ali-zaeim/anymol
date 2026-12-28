@@ -1,3 +1,4 @@
+import { ModelSymmetry } from 'molstar/lib/mol-model-formats/structure/property/symmetry';
 import { StructureSelection } from 'molstar/lib/mol-model/structure/query/selection';
 import { StructureElement } from 'molstar/lib/mol-model/structure/structure/element';
 import { StateTransforms } from 'molstar/lib/mol-plugin-state/transforms';
@@ -164,10 +165,15 @@ export class RepresentationController {
                 const parentStruct = parent.obj?.data ?? structure.cell.obj?.data;
                 const structureHash = parentStruct?.hashCode;
                 const applyRoot = StateTree.getDecoratorRoot(state.tree, parent.transform.ref);
-                // Only use hash-pinned bundles for fixed-hierarchy coordinate trajectories so
-                // Assembly->Model switches and differing-hierarchy multi-model PDBs never vanish.
+                // Only use hash-pinned bundles for fixed-hierarchy coordinate trajectories without
+                // BIOMT assemblies so Assembly<->Model switches and differing-hierarchy PDBs never vanish.
+                const hasAssemblies = Boolean(
+                    parentStruct
+                    && parentStruct.models.length > 0
+                    && (ModelSymmetry.Provider.get(parentStruct.models[0])?.assemblies.length ?? 0) > 0,
+                );
                 const isFixedTrajectory = Boolean(
-                    parentStruct && (
+                    parentStruct && !hasAssemblies && (
                         (parentStruct.models.length === 1 && parentStruct.models[0].sourceData.kind === TOPOLOGY_FORMAT)
                         || (
                             state.tree.transforms.has(parent.transform.ref)

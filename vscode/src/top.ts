@@ -121,15 +121,38 @@ const POLYMER_RES_NAMES = new Set([
     'ADE', 'URA', 'GUA', 'CYT', 'THY',
 ]);
 
+const WATER_OXYGEN_RES_NAMES = new Set([
+    ...WATER_NAMES, ...WATER4_NAMES, ...WATER5_NAMES, 'H2O', 'DOD', 'TIP',
+]);
+const STANDARD_BIO_RES_NAMES = new Set([
+    ...POLYMER_RES_NAMES,
+    'SEP', 'TPO', 'PTR', 'PCA', 'HYP', 'LSN', 'NH2', 'FOR', 'CT3', 'UNK', 'CRO',
+    'DI', 'DU', 'DI5', 'DI3', 'DU5', 'DU3', 'RI', 'RI5', 'RI3', 'I', 'T', 'N', 'DN',
+]);
+const AMBIGUOUS_NUCLEOBASE_RES_NAMES = new Set([
+    'ADE', 'URA', 'GUA', 'CYT', 'THY', 'RU', 'RA', 'RC', 'RG',
+]);
+const NUCLEIC_BACKBONE_ATOMS = new Set([
+    'P', "C4'", 'C4*', "O3'", 'O3*', "C3'", 'C3*', "O5'", 'O5*',
+]);
+const HMR_TWO_LETTER_SYMBOLS = new Set([
+    'CA', 'CL', 'CO', 'CR', 'CS', 'CU', 'CD', 'CE',
+    'NA', 'NI', 'NB', 'ND', 'NE',
+    'OS',
+    'SE', 'SI', 'SR', 'SN', 'SB', 'SC',
+    'PB', 'PD', 'PT', 'PR', 'PM', 'PO', 'PU', 'PA',
+]);
 const VIRTUAL_ATOM_NAME_RE = /^(?:MW|EPW|LP\d*|VS\d*|DUM\d*)$/i;
 const UNITED_CARBON_TYPE_RE = /^(?:CH[0-4]r?|CS[12]|CR1|LP[23])$/i;
-const MARTINI_BEAD_NAME_RE = /^(?:BB|SC\d+)$/;
-const MARTINI_MASS_BEAD_NAME_RE = /^(?:BB|SC\d+|R\d+|GL\d+|PO4|NC3|NH3|ROH|C\d+[AB]|D\d+[AB]|W)$/;
+const MARTINI_SC_NAME_RE = /^SC\d+$/;
+const SC_ION_RES_RE = /^SC\d*[+-]\d*$/;
+const MARTINI_MASS_BEAD_NAME_RE = /^(?:BB|R\d+|GL\d+|PO4|NC3|NH3|ROH|C\d+[AB]|D\d+[AB]|W)$/;
 const MARTINI_BEAD_TYPE_RE = /^(?:[ST]?[PNCQ](?:[0-6][A-Z0-9]*|DA|A|D)|[ST]?X[1-4][A-Z0-9]*)$/i;
 const MARTINI_RES_NAMES = new Set([
     'CHOL', 'DPPC', 'DOPC', 'POPC', 'POPE', 'DOPE', 'POPG', 'POPS',
     'DLPC', 'DMPC', 'DSPC', 'W', 'PW',
 ]);
+const MARTINI_SC_RES_NAMES = new Set([...MARTINI_RES_NAMES, ...STANDARD_BIO_RES_NAMES]);
 
 const TOP_LEVEL_SECTIONS = new Set([
     'defaults', 'atomtypes', 'bondtypes', 'pairtypes', 'angletypes',
@@ -331,9 +354,22 @@ function resolveAtomElement(
         || Math.abs(mass - 54.0) < 0.1
         || Math.abs(mass - 72.0) < 0.1
     );
+    const isMartiniWater = upperAtom === 'W'
+        && (upperRes === 'W' || upperRes === 'PW')
+        && (!hasPositiveMass || (mass >= 32.0 && mass <= 78.0));
+    const isMartiniSc = MARTINI_SC_NAME_RE.test(upperAtom)
+        && upperRes !== 'SC'
+        && !SC_ION_RES_RE.test(upperRes)
+        && !(hasPositiveMass && Math.abs(mass - 44.956) < 0.025)
+        && (!hasPositiveMass || (mass >= 32.0 && mass <= 78.0))
+        && (
+            MARTINI_SC_RES_NAMES.has(upperRes)
+            || MARTINI_BEAD_TYPE_RE.test(atomType)
+        );
     if (
-        MARTINI_BEAD_NAME_RE.test(upperAtom)
-        || (upperRes === 'W' && upperAtom === 'W')
+        upperAtom === 'BB'
+        || isMartiniWater
+        || isMartiniSc
         || (isMartiniBeadMass && (
             MARTINI_MASS_BEAD_NAME_RE.test(upperAtom)
             || MARTINI_RES_NAMES.has(upperRes)
@@ -353,7 +389,7 @@ function resolveAtomElement(
         ) {
             return 'C';
         }
-        // Guard against HMR / heavy-hydrogen water (e.g. HW/1HB mass 4.032 ~ He, OW mass 9.95).
+        // Guard against HMR / heavy-hydrogen water (e.g. HW/1HB mass 4.032 ~ He, OW/OH2 mass 9.95..13.98).
         if (
             /^\d*H/.test(upperAtom)
             && !(upperAtom === 'HE' && (upperRes === 'HE' || upperRes === 'HEL') && Math.abs(mass - 4.0026) < 0.01)
@@ -362,7 +398,25 @@ function resolveAtomElement(
         ) {
             return 'H';
         }
-        if (upperAtom === 'OW' && ALL_WATER_NAMES.has(upperRes) && mass >= 8.0 && mass <= 16.5) return 'O';
+        if (
+            (upperAtom === 'OW' || upperAtom === 'OH2' || (upperAtom === 'O' && WATER_OXYGEN_RES_NAMES.has(upperRes)))
+            && mass >= 8.0 && mass <= 16.5
+        ) {
+            return 'O';
+        }
+        // Guard HMR mass-depleted organic heavy atoms (C/N/O/S/P losing 1-3 H mass units).
+        const alphaPrefix = /^[A-Z]+/.exec(upperAtom)?.[0] ?? '';
+        if (
+            alphaPrefix.length > 0
+            && (!HMR_TWO_LETTER_SYMBOLS.has(alphaPrefix) || STANDARD_BIO_RES_NAMES.has(upperRes))
+        ) {
+            const first = alphaPrefix.charCodeAt(0);
+            if (first === 67 && mass >= 8.5 && mass <= 12.5) return 'C';       // 'C'
+            if (first === 78 && mass >= 10.5 && mass <= 14.5) return 'N';      // 'N'
+            if (first === 79 && mass >= 11.5 && mass <= 16.5) return 'O';      // 'O'
+            if (first === 83 && mass >= 28.0 && mass <= 32.5) return 'S';      // 'S'
+            if (first === 80 && mass >= 27.0 && mass <= 31.5) return 'P';      // 'P'
+        }
         const byMass = elementFromMass(mass);
         if (byMass) return byMass;
     }
@@ -385,9 +439,21 @@ function generatedChainId(index: number): string {
 }
 
 function isPolymerCompound(def: CompoundDef, singleResidue: boolean): boolean {
-    if (!singleResidue) return true;
     const nAtoms = def.resnrs.length;
-    if (nAtoms === 0) return false;
+    if (nAtoms < 2) return false;
+    let allFreeNucleobaseRes = true;
+    let hasNucleicBackbone = false;
+    for (let a = 0; a < nAtoms; a++) {
+        if (allFreeNucleobaseRes && !AMBIGUOUS_NUCLEOBASE_RES_NAMES.has(def.residu[a].toUpperCase())) {
+            allFreeNucleobaseRes = false;
+        }
+        if (!hasNucleicBackbone && NUCLEIC_BACKBONE_ATOMS.has(def.atom[a].toUpperCase())) {
+            hasNucleicBackbone = true;
+        }
+        if (!allFreeNucleobaseRes && hasNucleicBackbone) break;
+    }
+    if (allFreeNucleobaseRes && !hasNucleicBackbone) return false;
+    if (!singleResidue) return true;
     const upperRes = def.residu[0].toUpperCase();
     if (POLYMER_RES_NAMES.has(upperRes)) return true;
     if (nAtoms < 3) return false;

@@ -4,6 +4,12 @@ import type { PluginContext } from 'molstar/lib/mol-plugin/context';
 import type { StateObjectSelector } from 'molstar/lib/mol-state';
 import { CoordinateProvider } from './trajectory.ts';
 import type { CoordinateFrame, CoordinateFrames, DeferredCoordinates } from './trajectory.ts';
+import {
+    attachCoordinatesCell,
+    cellFromParams,
+    getCoordinatesCell,
+    parseCellHeader,
+} from '../codec.ts';
 import type { CoordinatesSource, FrameFetcher } from '../types.ts';
 import { bytesToFloat32Array, decodeCoordinates, hasBytes, withServedFetch } from '../utils.ts';
 
@@ -68,10 +74,11 @@ async function fetchServedFrame(
         if (!response.ok || response.headers.get('x-anymol-frame') !== '1') return null;
         const buffer = await response.arrayBuffer();
         const encoding = response.headers.get('x-anymol-encoding');
+        const cell = parseCellHeader(response.headers.get('x-anymol-cell'));
         if (encoding === 'xtc') {
             return {
                 kind: 'frame',
-                decode: () => decodeCoordinates({ encoding: 'xtc', atom_count: atomCount }, buffer),
+                decode: () => decodeCoordinates({ encoding: 'xtc', atom_count: atomCount, cell }, buffer),
             };
         }
         if (encoding === 'uint16') {
@@ -83,10 +90,10 @@ async function fetchServedFrame(
             const origin: [number, number, number] = [parts[0], parts[1], parts[2]];
             return {
                 kind: 'frame',
-                decode: () => decodeCoordinates({ encoding: 'uint16', atom_count: atomCount, origin, scale }, buffer),
+                decode: () => decodeCoordinates({ encoding: 'uint16', atom_count: atomCount, origin, scale, cell }, buffer),
             };
         }
-        return { kind: 'frame', decode: () => bytesToFloat32Array(buffer) };
+        return { kind: 'frame', decode: () => attachCoordinatesCell(bytesToFloat32Array(buffer), cell) };
     }, aborts, signal);
 }
 
@@ -218,7 +225,8 @@ export class CoordinateBackend extends Backend {
         }
         const coordinates = this.provider?.get(frame)
             ?? (this.firstReady?.frame === frame ? this.firstReady.coordinates : undefined);
-        return coordinates ? this.render.coordinates.get(frame, coordinates) : null;
+        if (!coordinates) return null;
+        return this.render.coordinates.get(frame, coordinates, cellFromParams(getCoordinatesCell(coordinates)));
     }
 
     commitFrame(frame: number, atomicCoordinateFrame: CoordinateFrame) {

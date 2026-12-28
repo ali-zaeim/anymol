@@ -1271,3 +1271,205 @@ def test_dcd_timeseries_does_not_desync_isolated_reader_cursor(monkeypatch):
         assert u.trajectory.frame == 0
     finally:
         view.close()
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_isolated_reader_propagates_mutated_convert_units_units_and_scale_factors():
+    mda = pytest.importorskip("MDAnalysis")
+    np = pytest.importorskip("numpy")
+    df = pytest.importorskip("MDAnalysisTests.datafiles")
+
+    # 1. Post-init `convert_units = False` on XTC propagates to isolated reader.
+    u_xtc = mda.Universe(df.GRO, df.XTC)
+    u_xtc.trajectory.convert_units = False
+    expected_xtc = [u_xtc.trajectory[f].positions.T.copy() for f in (0, 2)]
+    u_xtc.trajectory[0]
+    v_xtc = MolView.from_mdanalysis(u_xtc, stop=3, precision=None)
+    try:
+        for idx, f in enumerate((0, 2)):
+            served = np.frombuffer(
+                v_xtc._read_served_frame(str(f)), dtype=np.float32
+            ).reshape(3, -1)
+            np.testing.assert_allclose(served, expected_xtc[idx], rtol=0, atol=1e-5)
+    finally:
+        v_xtc.close()
+
+    # 2. Post-init mutated `units` dict on DCD propagates to both streamed and preloaded views.
+    u_dcd = mda.Universe(df.PSF, df.DCD)
+    u_dcd.trajectory.units = {"time": "AKMA", "length": "nm"}
+    expected_dcd = np.stack([u_dcd.trajectory[f].positions.T.copy() for f in range(3)])
+    u_dcd.trajectory[0]
+    v_dcd_stream = MolView.from_mdanalysis(u_dcd, stop=3, precision=None)
+    try:
+        for f in range(3):
+            served = np.frombuffer(
+                v_dcd_stream._read_served_frame(str(f)), dtype=np.float32
+            ).reshape(3, -1)
+            np.testing.assert_allclose(served, expected_dcd[f], rtol=0, atol=1e-4)
+    finally:
+        v_dcd_stream.close()
+
+    v_dcd_pre = MolView.from_mdanalysis(u_dcd, stop=3, preload=True)
+    try:
+        pre_block = np.frombuffer(
+            v_dcd_pre._source["frames_data"], dtype=np.float32
+        ).reshape(3, 3, -1)
+        np.testing.assert_allclose(pre_block, expected_dcd, rtol=0, atol=1e-4)
+    finally:
+        v_dcd_pre.close()
+
+    # 3. Post-init mutated `scale_factors['coordinates'] = 2.0` on NCDF propagates to isolated reader.
+    u_nc = mda.Universe(df.PRMncdf, df.NCDF)
+    u_nc.trajectory.scale_factors["coordinates"] = 2.0
+    expected_nc = [u_nc.trajectory[f].positions.T.copy() for f in (0, 1)]
+    u_nc.trajectory[0]
+    v_nc = MolView.from_mdanalysis(u_nc, stop=2, precision=None)
+    try:
+        for f in (0, 1):
+            served = np.frombuffer(
+                v_nc._read_served_frame(str(f)), dtype=np.float32
+            ).reshape(3, -1)
+            np.testing.assert_allclose(served, expected_nc[f], rtol=0, atol=1e-5)
+    finally:
+        v_nc.close()
+
+
+def test_mdanalysis_element_inference_ions_united_atom_virtual_sites_and_massless_amber():
+    mda = pytest.importorskip("MDAnalysis")
+    np = pytest.importorskip("numpy")
+    from MDAnalysis.coordinates.memory import MemoryReader
+
+    # 1. Single-atom CA2 -> CA, RUB -> RB, united-atom CS1/CS2 -> C, expanded virtual sites -> X,
+    #    water OM/M -> X, while non-water ligand OM -> O (not X) and multi-atom CA2 ligand -> C.
+    atom_specs = [
+        ("CA2", "CA2", 0),
+        ("RUB", "RUB", 1),
+        ("CS1", "POPC", 2),
+        ("CS2", "POPC", 2),
+        ("CS1", "CS", 3),
+        ("LP3", "LIG", 4),
+        ("LP4", "LIG", 4),
+        ("LP", "LIG", 4),
+        ("VS1", "LIG", 4),
+        ("DUM", "LIG", 4),
+        ("DUM1", "LIG", 4),
+        ("EP1", "LIG", 4),
+        ("OM", "LIG", 4),
+        ("M", "LIG", 4),
+        ("OM", "SWM4", 5),
+        ("M", "TIP4", 6),
+        ("CA2", "CA2", 7),
+        ("O1", "CA2", 7),
+    ]
+    n = len(atom_specs)
+    res_indices = np.array([r for _, _, r in atom_specs], dtype=int)
+    n_res = int(res_indices.max()) + 1
+    resnames = [""] * n_res
+    for _, rn, ri in atom_specs:
+        resnames[ri] = rn
+
+    u = mda.Universe.empty(
+        n, n_residues=n_res, atom_resindex=res_indices, trajectory=True
+    )
+    u.add_TopologyAttr("names", [nm for nm, _, _ in atom_specs])
+    u.add_TopologyAttr("resnames", resnames)
+    u.load_new(np.zeros((1, n, 3), dtype=np.float32), format=MemoryReader)
+    v = MolView.from_mdanalysis(u, preload=True)
+    try:
+        elems = unpack_topology(v._source["model"]["data"])["elements"]
+        expected = [
+            "CA",  # 1-atom CA2
+            "RB",  # 1-atom RUB
+            "C",  # POPC.CS1
+            "C",  # POPC.CS2
+            "CS",  # CS.CS1 ion
+            "X",  # LP3
+            "X",  # LP4
+            "X",  # LP
+            "X",  # VS1
+            "X",  # DUM
+            "X",  # DUM1
+            "X",  # EP1
+            "O",  # LIG.OM (not X!)
+            "M",  # LIG.M (not X!)
+            "X",  # SWM4.OM (water virtual site)
+            "X",  # TIP4.M (water virtual site)
+            "C",  # multi-atom CA2 ligand atom CA2
+            "O",  # multi-atom CA2 ligand atom O1
+        ]
+        assert elems == expected
+    finally:
+        v.close()
+
+    # Subsetting to the single atom CA2 inside the 2-atom CA2 ligand must still resolve to C.
+    v_sub = MolView.from_mdanalysis(u.atoms[[16]], preload=True)
+    try:
+        assert unpack_topology(v_sub._source["model"]["data"])["elements"] == ["C"]
+    finally:
+        v_sub.close()
+
+    # 2. Mass-less ligand-only dotless AMBER types (CA, OS, NB, CD, CR, CS, NA, CN)
+    #    must NOT resolve to metals, while dotted SYBYL types and unambiguous bare metals still work.
+    amber_names = ["C1", "O1", "N1", "C2", "C3", "C4", "N2", "C5"]
+    amber_types = ["CA", "OS", "NB", "CD", "CR", "CS", "NA", "CN"]
+    u_amber = mda.Universe.empty(
+        len(amber_names),
+        n_residues=1,
+        atom_resindex=np.zeros(len(amber_names), dtype=int),
+        trajectory=True,
+    )
+    u_amber.add_TopologyAttr("names", amber_names)
+    u_amber.add_TopologyAttr("types", amber_types)
+    u_amber.add_TopologyAttr("resnames", ["LIG"])
+    u_amber.load_new(
+        np.zeros((1, len(amber_names), 3), dtype=np.float32), format=MemoryReader
+    )
+    v_amber = MolView.from_mdanalysis(u_amber, preload=True)
+    try:
+        assert unpack_topology(v_amber._source["model"]["data"])["elements"] == [
+            "C",
+            "O",
+            "N",
+            "C",
+            "C",
+            "C",
+            "N",
+            "C",
+        ]
+    finally:
+        v_amber.close()
+
+    u_sybyl_nomass = mda.Universe.empty(
+        4, n_residues=1, atom_resindex=np.zeros(4, dtype=int), trajectory=True
+    )
+    u_sybyl_nomass.add_TopologyAttr("names", ["X1", "X2", "X3", "X4"])
+    u_sybyl_nomass.add_TopologyAttr("types", ["C.ar", "N.pl3", "O.co2", "FE"])
+    u_sybyl_nomass.add_TopologyAttr("resnames", ["LIG"])
+    u_sybyl_nomass.load_new(np.zeros((1, 4, 3), dtype=np.float32), format=MemoryReader)
+    v_sybyl = MolView.from_mdanalysis(u_sybyl_nomass, preload=True)
+    try:
+        assert unpack_topology(v_sybyl._source["model"]["data"])["elements"] == [
+            "C",
+            "N",
+            "O",
+            "FE",
+        ]
+    finally:
+        v_sybyl.close()
+
+    u_bare_metals = mda.Universe.empty(
+        3, n_residues=3, atom_resindex=np.arange(3, dtype=int), trajectory=True
+    )
+    u_bare_metals.add_TopologyAttr("names", ["M1", "M2", "M3"])
+    u_bare_metals.add_TopologyAttr("types", ["FE", "ZN", "MG"])
+    u_bare_metals.add_TopologyAttr("resnames", ["LIG", "LIG", "LIG"])
+    u_bare_metals.load_new(np.zeros((1, 3, 3), dtype=np.float32), format=MemoryReader)
+    v_metals = MolView.from_mdanalysis(u_bare_metals, preload=True)
+    try:
+        assert unpack_topology(v_metals._source["model"]["data"])["elements"] == [
+            "FE",
+            "ZN",
+            "MG",
+        ]
+    finally:
+        v_metals.close()
